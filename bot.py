@@ -8576,7 +8576,7 @@ async def resolve_board_key(ctx, board, reference):
     if selected == "map":
         if reference is None or not reference.strip().isdigit():
             await ctx.send(
-                "Give the map ID: `!leaderboard restore map <id>`."
+                f"Give the map ID: `!{ctx.command.qualified_name} map <id>`."
             )
             return None
         map_id = int(reference.strip())
@@ -8648,6 +8648,79 @@ async def leaderboard_restore(ctx, board: str, reference: str = None):
         f"-# Before the write {note}.",
         colour=discord.Color.green(),
     ))
+
+RAW_LEADERBOARD_ROWS = 25
+
+def build_raw_leaderboard_view(label, board, limit=RAW_LEADERBOARD_ROWS):
+    """A map or cup board as a Components V2 card with each time exactly as
+    stored, so sub-millisecond differences between players show."""
+    lines = []
+    for pos, entry in enumerate(board[:limit]):
+        if not isinstance(entry, dict):
+            lines.append(f"{format_position(pos)} -- unreadable row --")
+            continue
+        user_id = entry.get("UserId")
+        name = discord.utils.escape_markdown(
+            " ".join(str(entry.get("Name") or f"User {user_id}").split())
+        )
+        flag = country_code_to_emoji(entry.get("Country"))
+        value = entry.get("Value")
+        # repr gives the shortest string that round-trips the float, so
+        # every digit the game stored is there and none are invented.
+        shown = repr(value) if isinstance(value, (int, float)) else "--"
+        parts = [format_position(pos)]
+        if flag:
+            parts.append(flag)
+        parts.append(f"**{name}**")
+        lines.append(f"{' '.join(parts)} — `{shown}`")
+
+    container = discord.ui.Container(accent_colour=MAP_COLOR)
+    container.add_item(discord.ui.TextDisplay(
+        f"## Raw times\n-# {label} · top {min(len(board), limit)} of "
+        f"{len(board)} · seconds, unformatted"
+    ))
+    container.add_item(discord.ui.Separator())
+    container.add_item(discord.ui.TextDisplay("\n".join(lines) or "No rows."))
+
+    note = dev_universe_note()
+    if note:
+        container.add_item(discord.ui.TextDisplay(note))
+
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(container)
+    return view
+
+@leaderboard_command.command(name="raw")
+@is_admin()
+async def leaderboard_raw(ctx, board: str, reference: str = None):
+    """!leaderboard raw <map|cup> [id] — times as stored, unformatted"""
+    async with ctx.typing():
+        target = await resolve_board_key(ctx, board, reference)
+        if target is None:
+            return
+        label, key = target
+        rows = await fetch_board(key)
+
+    if not rows:
+        await ctx.send(view=simple_card(
+            f"There's no board stored for {label}.",
+            colour=discord.Color.red(),
+        ))
+        return
+
+    # Names the game didn't store come from one batched lookup.
+    shown = [e for e in rows[:RAW_LEADERBOARD_ROWS] if isinstance(e, dict)]
+    names = await fetch_usernames([
+        normalize_user_id(e.get("UserId")) for e in shown if not e.get("Name")
+    ])
+    for e in shown:
+        if not e.get("Name"):
+            name = names.get(normalize_user_id(e.get("UserId")))
+            if name:
+                e["Name"] = name
+
+    await ctx.send(view=build_raw_leaderboard_view(label, rows),
+                   allowed_mentions=SILENT)
 
 @bot.command(name="communitymaps", hidden=True)
 @is_admin()
