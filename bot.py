@@ -1003,6 +1003,46 @@ async def fetch_board(key):
         return None
     return sort_board_entries(board)
 
+def clean_map_reference(reference):
+    """A map argument without the quotes a consume-rest parameter keeps."""
+    return (reference or "").strip().strip("\"'“”").strip()
+
+def official_map_keys(name):
+    """Keys an official map's board may sit under, likeliest first. The game
+    stores it under the map name with spaces as underscores; the title-cased
+    spelling covers an admin typing "candy corn"."""
+    typed = "_".join(name.split())
+    titled = "_".join(word[:1].upper() + word[1:] for word in name.split())
+    return [typed] if titled == typed else [typed, titled]
+
+async def resolve_map_board(reference):
+    """A map board from a community map ID or an official map name, as
+    (label, key, entry, rows). entry is the community entry (None for an
+    official map), rows the sorted board or None when nothing is stored.
+    None when no map was given."""
+    cleaned = clean_map_reference(reference)
+    if not cleaned:
+        return None
+
+    if cleaned.isdigit():
+        map_id = int(cleaned)
+        key = MAP_LEADERBOARD_KEY.format(id=map_id)
+        maps_by_id, rows = await asyncio.gather(get_community_maps(), fetch_board(key))
+        entry = (maps_by_id or {}).get(map_id)
+        # A board can outlive its map, so an unknown ID still resolves.
+        name = (entry or {}).get("Name") or "Unnamed Map"
+        return f"the **{name}** board (map `{map_id}`)", key, entry, rows
+
+    keys = official_map_keys(cleaned)
+    for key in keys:
+        rows = await fetch_board(key)
+        if rows is not None:
+            break
+    else:
+        key, rows = keys[0], None
+    name = key.replace("_", " ")
+    return f"the **{name}** board (official map `{key}`)", key, None, rows
+
 async def find_player_on_board(user_id, key, value_formatter):
     """Where a player sits on a list-shaped board, as text, or None."""
     board = await fetch_board(key)
@@ -5829,11 +5869,9 @@ async def build_leaderboard_reply(target, guild=None):
             return None, f"No entries found for the **{title}** leaderboard."
         return embed, None
 
-    try:
-        map_id = int(selected)
-    except ValueError:
-        return None, ("Choose a map ID, `wins`, `medals`, `creators`, "
-                      "or `achievements`.")
+    if not clean_map_reference(selected).isdigit():
+        return await build_official_leaderboard_reply(target)
+    map_id = int(clean_map_reference(selected))
 
     maps_by_id = await get_community_maps()
     if not maps_by_id:
@@ -5851,6 +5889,44 @@ async def build_leaderboard_reply(target, guild=None):
         return None, f"No leaderboard found for `{key}`."
     return embed, None
 
+async def build_official_leaderboard_reply(target):
+    """An official map's board, by name, as (embed, error text)."""
+    resolved = await resolve_map_board(target)
+    if resolved is None:
+        return None, ("Choose a map ID or name, `wins`, `medals`, `creators`, "
+                      "or `achievements`.")
+    _, key, _, rows = resolved
+    if not rows:
+        return None, f"No leaderboard found for `{key}`."
+    embed = await build_leaderboard_embed(
+        rows, title=f"🏆 {key.replace('_', ' ')}", subtitle="Official map",
+    )
+    if embed is None:
+        return None, f"No leaderboard found for `{key}`."
+    return embed, None
+
+async def build_official_leaderboard_card_reply(target):
+    """The image version of build_official_leaderboard_reply."""
+    resolved = await resolve_map_board(target)
+    if resolved is None:
+        return None, ("Choose a map ID or name, `wins`, `medals`, `creators`, "
+                      "or `achievements`.")
+    _, key, _, rows = resolved
+    if not rows:
+        return None, f"No leaderboard found for `{key}`."
+    name = key.replace("_", " ")
+    view = await build_leaderboard_card_view(
+        rows,
+        title=name,
+        subtitle="Official map · Leaderboard",
+        footer=card_timestamp(),
+        shown_title=f"{name} · Official map",
+        medals=False,
+    )
+    if view is None:
+        return None, f"No leaderboard found for `{key}`."
+    return view, None
+
 async def build_leaderboard_card_reply(target, guild=None):
     """The image version of build_leaderboard_reply: (view, error text)."""
     selected = target.strip().lower()
@@ -5858,11 +5934,9 @@ async def build_leaderboard_card_reply(target, guild=None):
         return await build_achievement_leaderboard_card_view(guild)
     if selected in GLOBAL_LEADERBOARDS:
         return await build_global_leaderboard_card_view(selected)
-    try:
-        map_id = int(selected)
-    except ValueError:
-        return None, ("Choose a map ID, `wins`, `medals`, `creators`, "
-                      "or `achievements`.")
+    if not clean_map_reference(selected).isdigit():
+        return await build_official_leaderboard_card_reply(target)
+    map_id = int(clean_map_reference(selected))
     maps_by_id = await get_community_maps()
     if not maps_by_id:
         return None, "Failed to fetch the community map list."
@@ -5879,7 +5953,7 @@ async def build_leaderboard_card_reply(target, guild=None):
     description="Show a map, wins, medals, creators or achievements leaderboard",
 )
 @app_commands.describe(
-    target="Community map ID, wins, medals, creators, or achievements"
+    target="Community map ID, official map name, wins, medals, creators, or achievements"
 )
 async def leaderboard_slash_command(interaction: discord.Interaction, target: str):
     await interaction.response.defer()
@@ -5900,7 +5974,7 @@ async def leaderboard_slash_command(interaction: discord.Interaction, target: st
 # Prefix-only, so the admin `remove` subcommand never reaches anyone's slash
 # list. The slash command above stays a plain command, unchanged by the group.
 @bot.group(name="leaderboard", invoke_without_command=True)
-async def leaderboard_command(ctx, target: str):
+async def leaderboard_command(ctx, *, target: str):
     """Show a map, wins, medals, creators or achievements leaderboard."""
     if card_render is not None:
         async with ctx.typing():
@@ -8471,19 +8545,19 @@ async def resolve_removal_board(ctx, user_id, board, reference):
         )
 
     if selected == "map":
-        if reference is None or not reference.strip().isdigit():
+        resolved = await resolve_map_board(reference)
+        if resolved is None:
             await ctx.send(
-                "Give the map ID: `!leaderboard remove <player> map <id>`."
+                "Give the map: `!leaderboard remove <player> map <id|name>`."
             )
             return None
-        map_id = int(reference.strip())
-        maps_by_id = await get_community_maps()
-        entry = (maps_by_id or {}).get(map_id)
-        # A board can outlive its map, so an unknown ID is still removable.
-        name = (entry or {}).get("Name") or "Unnamed Map"
-        key = MAP_LEADERBOARD_KEY.format(id=map_id)
+        label, key, _, rows = resolved
+        if rows is None and not clean_map_reference(reference).isdigit():
+            # A misspelt official map would otherwise "succeed" on nothing.
+            await ctx.send(f"There's no board stored for {label}.")
+            return None
         return (
-            f"the **{name}** board (map `{map_id}`)",
+            label,
             functools.partial(purge_player_from_board, user_id, key),
             functools.partial(find_player_on_board, user_id, key, format_time),
         )
@@ -8500,7 +8574,7 @@ async def resolve_removal_board(ctx, user_id, board, reference):
         )
 
     await ctx.send(
-        "Board must be `wins`, `medals`, `creators`, `map <id>`, or "
+        "Board must be `wins`, `medals`, `creators`, `map <id|name>`, or "
         "`cup [index|DD/MM/YYYY]`."
     )
     return None
@@ -8574,19 +8648,14 @@ async def resolve_board_key(ctx, board, reference):
     selected = board.strip().lower()
 
     if selected == "map":
-        if reference is None or not reference.strip().isdigit():
+        resolved = await resolve_map_board(reference)
+        if resolved is None:
             await ctx.send(
-                f"Give the map ID: `!{ctx.command.qualified_name} map <id>`."
+                f"Give the map: `!{ctx.command.qualified_name} map <id|name>`."
             )
             return None
-        map_id = int(reference.strip())
-        maps_by_id = await get_community_maps()
-        entry = (maps_by_id or {}).get(map_id)
-        name = (entry or {}).get("Name") or "Unnamed Map"
-        return (
-            f"the **{name}** board (map `{map_id}`)",
-            MAP_LEADERBOARD_KEY.format(id=map_id),
-        )
+        label, key, _, _ = resolved
+        return label, key
 
     if selected == "cup":
         index = await resolve_cup_reference(ctx, reference)
@@ -8595,14 +8664,14 @@ async def resolve_board_key(ctx, board, reference):
         return f"Daily Cup #{index}", f"DailyCup_{index}"
 
     await ctx.send(
-        "Board must be `map <id>` or `cup [index|DD/MM/YYYY]`."
+        "Board must be `map <id|name>` or `cup [index|DD/MM/YYYY]`."
     )
     return None
 
 @leaderboard_command.command(name="restore")
 @is_admin()
-async def leaderboard_restore(ctx, board: str, reference: str = None):
-    """!leaderboard restore <map|cup> [id] — rewrite a board as a buffer"""
+async def leaderboard_restore(ctx, board: str, *, reference: str = None):
+    """!leaderboard restore <map|cup> [id|name] — rewrite a board as a buffer"""
     async with ctx.typing():
         target = await resolve_board_key(ctx, board, reference)
         if target is None:
@@ -8692,8 +8761,8 @@ def build_raw_leaderboard_view(label, board, limit=RAW_LEADERBOARD_ROWS):
 
 @leaderboard_command.command(name="raw")
 @is_admin()
-async def leaderboard_raw(ctx, board: str, reference: str = None):
-    """!leaderboard raw <map|cup> [id] — times as stored, unformatted"""
+async def leaderboard_raw(ctx, board: str, *, reference: str = None):
+    """!leaderboard raw <map|cup> [id|name] — times as stored, unformatted"""
     async with ctx.typing():
         target = await resolve_board_key(ctx, board, reference)
         if target is None:
@@ -8784,8 +8853,8 @@ async def community_maps_admin(ctx, action: str = None):
 
 @leaderboard_command.command(name="remove")
 @is_admin()
-async def leaderboard_remove(ctx, player: str, board: str, reference: str = None):
-    """!leaderboard remove <player> <wins|medals|creators|map|cup> [id]"""
+async def leaderboard_remove(ctx, player: str, board: str, *, reference: str = None):
+    """!leaderboard remove <player> <wins|medals|creators|map|cup> [id|name]"""
     async with ctx.typing():
         user_id, name = await resolve_admin_target(ctx, player)
         if user_id is None:
