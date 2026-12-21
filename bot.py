@@ -1003,6 +1003,14 @@ async def fetch_board(key):
         return None
     return sort_board_entries(board)
 
+def drop_map_prefix(target):
+    """`map 9234` or `map "Candy Corn"` as the bare map, so the view command
+    takes the same `map <id|name>` form as remove, raw and restore."""
+    words = target.strip().split(None, 1)
+    if len(words) == 2 and words[0].lower() == "map":
+        return words[1]
+    return target
+
 def clean_map_reference(reference):
     """A map argument without the quotes a consume-rest parameter keeps."""
     return (reference or "").strip().strip("\"'“”").strip()
@@ -5818,6 +5826,7 @@ async def build_leaderboard_reply(target, guild=None):
     Shared by the slash command and the prefix group so the two renderings
     of the same board can't drift apart.
     """
+    target = drop_map_prefix(target)
     selected = target.strip().lower()
 
     if selected == "achievements":
@@ -5929,6 +5938,7 @@ async def build_official_leaderboard_card_reply(target):
 
 async def build_leaderboard_card_reply(target, guild=None):
     """The image version of build_leaderboard_reply: (view, error text)."""
+    target = drop_map_prefix(target)
     selected = target.strip().lower()
     if selected == "achievements":
         return await build_achievement_leaderboard_card_view(guild)
