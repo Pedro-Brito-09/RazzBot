@@ -1017,10 +1017,10 @@ def clean_map_reference(reference):
 
 def official_map_keys(name):
     """Keys an official map's board may sit under, likeliest first. The game
-    stores it under the map name with spaces as underscores; the title-cased
+    stores it under the map name as written, spaces and all; the title-cased
     spelling covers an admin typing "candy corn"."""
-    typed = "_".join(name.split())
-    titled = "_".join(word[:1].upper() + word[1:] for word in name.split())
+    typed = " ".join(name.split())
+    titled = " ".join(word[:1].upper() + word[1:] for word in name.split())
     return [typed] if titled == typed else [typed, titled]
 
 async def resolve_map_board(reference):
@@ -1048,8 +1048,7 @@ async def resolve_map_board(reference):
             break
     else:
         key, rows = keys[0], None
-    name = key.replace("_", " ")
-    return f"the **{name}** board (official map `{key}`)", key, None, rows
+    return f"the **{key}** board (official map)", key, None, rows
 
 async def find_player_on_board(user_id, key, value_formatter):
     """Where a player sits on a list-shaped board, as text, or None."""
@@ -5908,7 +5907,7 @@ async def build_official_leaderboard_reply(target):
     if not rows:
         return None, f"No leaderboard found for `{key}`."
     embed = await build_leaderboard_embed(
-        rows, title=f"🏆 {key.replace('_', ' ')}", subtitle="Official map",
+        rows, title=f"🏆 {key}", subtitle="Official map",
     )
     if embed is None:
         return None, f"No leaderboard found for `{key}`."
@@ -5923,7 +5922,7 @@ async def build_official_leaderboard_card_reply(target):
     _, key, _, rows = resolved
     if not rows:
         return None, f"No leaderboard found for `{key}`."
-    name = key.replace("_", " ")
+    name = key
     view = await build_leaderboard_card_view(
         rows,
         title=name,
