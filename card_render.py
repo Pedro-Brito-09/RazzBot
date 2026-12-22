@@ -4143,8 +4143,8 @@ def draw_achievement_ring(canvas, icon, unlocked):
     place(canvas, layer, RING_LEFT, RING_TOP, RING_SIZE, RING_SIZE, rotate=-3)
 
 
-def draw_achievement_map(canvas, map_name, thumbnail):
-    """The map's photo in a white frame, its name tag over the corner."""
+def draw_achievement_map(canvas, thumbnail):
+    """The map's photo in a white frame."""
     width, height, border = 340, 210, 7
     frame = clip_to(solid(width, height, WHITE), rounded_mask(width, height, 12))
     inner = (width - 2 * border, height - 2 * border)
@@ -4158,22 +4158,6 @@ def draw_achievement_map(canvas, map_name, thumbnail):
                    (inner[1] - icon) / 2)
     frame.alpha_composite(clip_to(photo, rounded_mask(*inner, 5)), (px(border), px(border)))
     place(canvas, with_drop_shadow(frame, 7), 30, 110, width, height, rotate=-3)
-
-    label = Text("Map", HAND, 18, line_height=1, fill=rgba("#1E6E55"))
-    text = drawable_text(map_name or "", DISPLAY) or "Unnamed"
-    style = dict(stroke=6, stroke_color=rgba("#239372"))
-    room = 330 - 18 - label.width - 8 - 18
-    name = (fit_text(text, DISPLAY, 26, room, min_size=18, **style)
-            or ellipsize(text, DISPLAY, 18, room, **style))
-    tag_width, tag_height = 18 + label.width + 8 + name.width + 18, 6 + name.height + 2
-
-    def content(image, draw):
-        # align-items: baseline.
-        label.draw(draw, 18, 6 + name.baseline - label.baseline)
-        name.draw(draw, 18 + label.width + 8, 6)
-
-    body = strip(tag_width, tag_height, rgba("#7FE8C2"), CLIP_STAT, content)
-    place(canvas, with_drop_shadow(body, 4), 20, 86, tag_width, tag_height, rotate=-4)
 
 
 def draw_achievement_player(canvas, username, avatar):
@@ -4273,9 +4257,8 @@ def draw_achievement_stats(canvas, left, top, laid_out, widths):
 def compose_achievement_card(*, username, avatar_png=None, name, description="",
                              category=None, unlocked=True, icon_png=None,
                              unlocked_date=None, progress=None, rarity=None, owners=None,
-                             map_name=None, thumbnail_png=None, difficulty=None,
+                             is_map=False, thumbnail_png=None, difficulty=None,
                              completions=None):
-    is_map = map_name is not None
     unlocked = unlocked or is_map
     avatar = open_image(avatar_png)
     art = open_image(thumbnail_png if is_map else icon_png)
@@ -4284,7 +4267,7 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
     canvas, ink = player_backdrop(username, art or avatar, None,
                                   ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT)
     if is_map:
-        draw_achievement_map(canvas, map_name, art)
+        draw_achievement_map(canvas, art)
         tier = (difficulty or "").lower().split()
         fill, dark = DIFFICULTY_COLORS.get(tier[-1] if tier else "", NO_DIFFICULTY_COLORS)
         stats = [("Difficulty", difficulty or "Not set", fill, dark),
@@ -4348,7 +4331,7 @@ def render_achievement_card(**fields):
     A badge: `icon_png`, `unlocked`, `unlocked_date` (text), `category`
     (text after "Achievement ·"), `progress` ((current, goal), shown while
     locked), `rarity` ("4.2%") and `owners`; what's None is left out.
-    A map achievement is one with a `map_name`: `thumbnail_png`,
+    With `is_map` it's a map achievement: `thumbnail_png`,
     `difficulty` ("High Hard", None for "Not set") and `completions`. It has
     no locked look. `name` and `description` are shared.
     """

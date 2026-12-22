@@ -10551,7 +10551,7 @@ async def map_achievement_fields(item):
     map_name = (item["entry"] or {}).get("Name") or f"#{item['id']}"
     return {
         "name": item["names"][0], "description": f"Complete the map {map_name}.",
-        "map_name": map_name, "thumbnail_png": thumbnail_png,
+        "is_map": True, "thumbnail_png": thumbnail_png,
         "difficulty": rule_difficulty(item["rule"]),
         "completions": len(board) if board is not None else None,
     }
