@@ -4062,10 +4062,10 @@ ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT = 960, 460
 # The text column is centred between top 50px and bottom 70px, with 14px gaps.
 ACHIEVEMENT_TOP, ACHIEVEMENT_BOTTOM, ACHIEVEMENT_GAP = 50, 390, 14
 ACHIEVEMENT_RIGHT = ACHIEVEMENT_WIDTH - 28
-# The badge ring's box, and how wide round art is drawn in it: just under
-# the solid ring's inner edge, or clear of the dashes.
+# The badge ring's box, how wide cut-out art is drawn in it, and round art:
+# that reaches under the outline's middle, in the badges grid's proportions.
 RING_LEFT, RING_TOP, RING_SIZE = 45, 75, 280
-RING_ART, RING_DISC, RING_DISC_LOCKED = 180, 212, 190
+RING_ART, RING_DISC = 180, RING_SIZE * 72 / BADGE_TILE
 # (fill, text outline) per tier, after the colours of the forum's tags.
 DIFFICULTY_COLORS = {
     "easy": ("#8BE04E", "#3F8F1E"),
@@ -4116,10 +4116,9 @@ def draw_achievement_ring(canvas, icon, unlocked):
     ring = badge_outline("circle", not unlocked, rgba("#FFD64F") if unlocked else WHITE,
                          RING_SIZE)
     layer = Image.new("RGBA", ring.size, (0, 0, 0, 0))
-    disc = icon is None or is_full_disc(icon)
-    if disc:
-        # Art with its own background: cut round, tucked under the ring.
-        size = RING_DISC if unlocked else RING_DISC_LOCKED
+    if icon is None or is_full_disc(icon):
+        # Art with its own background, cut round.
+        size = RING_DISC
         if icon is None:
             art = badge_placeholder(size, True, rgba(BADGE_COLORS[0]), not unlocked)
         else:
