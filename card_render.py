@@ -4279,18 +4279,20 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
     is_map = map_name is not None
     unlocked = unlocked or is_map
     avatar = open_image(avatar_png)
-    # The other cards' gradient, from the player's avatar colours.
-    canvas, ink = player_backdrop(username, avatar, None,
+    art = open_image(thumbnail_png if is_map else icon_png)
+    # The other cards' gradient, in the map's or badge's colours; the
+    # player's when there's no art to take them from.
+    canvas, ink = player_backdrop(username, art or avatar, None,
                                   ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT)
     if is_map:
-        draw_achievement_map(canvas, map_name, open_image(thumbnail_png))
+        draw_achievement_map(canvas, map_name, art)
         tier = (difficulty or "").lower().split()
         fill, dark = DIFFICULTY_COLORS.get(tier[-1] if tier else "", NO_DIFFICULTY_COLORS)
         stats = [("Difficulty", difficulty or "Not set", fill, dark),
                  ("Completions", format_count(completions), "#6CC4F4", "#2A78B8")]
         kicker, progress = "Map achievement", None
     else:
-        draw_achievement_ring(canvas, open_image(icon_png), unlocked)
+        draw_achievement_ring(canvas, art, unlocked)
         stats = [("Unlocked", unlocked_date or "Yes", "#6CC4F4", "#2A78B8") if unlocked
                  else ("Status", "Locked", "#A6B4C8", "#5A6A85")]
         if rarity:
