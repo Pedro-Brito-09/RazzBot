@@ -186,8 +186,9 @@ LINK_CODE_EXPIRATIONS_KEY = "CodeExpirations"
 ROLES_DATASTORE = "Roles"
 ROLE_CONDITIONS = ("badge", "map")
 # Map achievement difficulties, easiest first. Spelled as the tags on the
-# forum where maps are requested; a map has one, or two that are neighbours.
+# forum where maps are requested. A map has one, and Low or High narrows it.
 MAP_DIFFICULTIES = ("Easy", "Medium", "Hard", "Insane", "INHUMANE", "HOW")
+DIFFICULTY_MODIFIERS = ("Low", "High")
 # The forum those requests are posted in.
 ACHIEVEMENT_FORUM_ID = 1537471287260090408
 # Rewards !give can queue, mapped to the Main_Data category each one lands in.
@@ -10083,41 +10084,55 @@ def visible_achievement_rules(rules):
     return [rule for rule in rules if rule.get("type") in ROLE_CONDITIONS]
 
 
-def order_difficulties(names):
-    """Difficulty names -> (canonical list easiest first, error text)."""
-    lookup = {name.lower(): index for index, name in enumerate(MAP_DIFFICULTIES)}
-    indexes = set()
-    for name in names:
-        index = lookup.get(name.strip().lower())
-        if index is None:
-            return None, (f"`{name}` isn't a difficulty. Use one or two of: "
-                          f"{', '.join(MAP_DIFFICULTIES)}.")
-        indexes.add(index)
-    ordered = [MAP_DIFFICULTIES[index] for index in sorted(indexes)]
-    if not ordered:
-        return None, "No difficulty given."
-    if len(ordered) > 2:
-        return None, f"A map has at most two difficulties, not {len(ordered)}."
-    if max(indexes) - min(indexes) > 1:
-        return None, (f"**{ordered[0]}** and **{ordered[1]}** aren't next to "
-                      f"each other, so a map can't be both.")
-    return ordered, None
+def read_difficulty(names):
+    """Difficulty words -> ("High Hard", None), or (None, error text): one
+    difficulty, and optionally one of Low and High."""
+    known = {name.lower(): name for name in MAP_DIFFICULTIES + DIFFICULTY_MODIFIERS}
+    levels, modifiers = [], []
+    for word in names:
+        name = known.get(word.strip().lower())
+        if name is None:
+            return None, (f"`{word}` isn't a difficulty. Use one of: "
+                          f"{', '.join(MAP_DIFFICULTIES)}, with Low or High "
+                          f"before it if needed.")
+        group = modifiers if name in DIFFICULTY_MODIFIERS else levels
+        if name not in group:
+            group.append(name)
+    if len(levels) > 1:
+        return None, (f"A map has one difficulty, not {' and '.join(levels)}. "
+                      f"Use Low or High for in-between ones.")
+    if len(modifiers) > 1:
+        return None, "A difficulty can't be both Low and High."
+    if not levels:
+        return None, (f"{modifiers[0]} needs a difficulty with it."
+                      if modifiers else "No difficulty given.")
+    return " ".join(modifiers + levels), None
 
-def parse_difficulties(text):
-    """"hard insane", "Hard/Insane" or "Hard, Insane" -> order_difficulties."""
-    return order_difficulties(re.findall(r"[^\s,/&+-]+", text))
+def parse_difficulty(text):
+    """"high hard" as typed in a command -> read_difficulty."""
+    return read_difficulty(re.findall(r"[^\s,/&+-]+", text))
 
 def rule_difficulty(rule):
-    """The rule's stored difficulties, or [] when none (or damaged)."""
+    """The rule's stored difficulty, or None when there's none.
+
+    The first version stored a list. One name in it still reads; two don't
+    say which side of the line the map is on, so they count as not set."""
     stored = rule.get("difficulty")
-    if not isinstance(stored, list) or not stored:
-        return []
-    ordered, _ = order_difficulties([str(name) for name in stored])
-    return ordered or []
+    if isinstance(stored, str):
+        return parse_difficulty(stored)[0]
+    if isinstance(stored, list):
+        return read_difficulty([str(name) for name in stored])[0]
+    return None
+
+def difficulty_level(difficulty):
+    """Where a stored difficulty sits, 0 (Low Easy) upwards."""
+    *modifier, name = difficulty.split()
+    step = {"Low": 0, "High": 2}[modifier[0]] if modifier else 1
+    return 3 * MAP_DIFFICULTIES.index(name) + step
 
 def difficulty_tag_names(tags):
-    """The difficulties among a forum post's tags."""
-    known = {name.lower() for name in MAP_DIFFICULTIES}
+    """The difficulty tags, Low and High included, among a post's tags."""
+    known = {name.lower() for name in MAP_DIFFICULTIES + DIFFICULTY_MODIFIERS}
     return [tag.name for tag in tags if tag.name.strip().lower() in known]
 
 def is_difficulty_post(channel):
@@ -10172,7 +10187,7 @@ async def find_map_post(posts, map_id, map_name):
     return next(iter(accepted or matches), None)
 
 async def post_difficulty(guild, map_id, map_name, *, channel=None, posts=None):
-    """A map's difficulty from its request post: (difficulties, error text).
+    """A map's difficulty from its request post: (difficulty, error text).
     The post the command was sent in is used unless it's for another map."""
     post = None
     if channel is not None and is_difficulty_post(channel):
@@ -10187,8 +10202,8 @@ async def post_difficulty(guild, map_id, map_name, *, channel=None, posts=None):
     names = difficulty_tag_names(post.applied_tags)
     if not names:
         return None, f"{post.mention} has no difficulty tag."
-    ordered, error = order_difficulties(names)
-    return ordered, f"{post.mention}: {error}" if error else None
+    difficulty, error = read_difficulty(names)
+    return difficulty, f"{post.mention}: {error}" if error else None
 
 def achievement_role_ranks(rules):
     """{role ID: rank}, lowest rank nearest the top of the role list: badges
@@ -10201,10 +10216,9 @@ def achievement_role_ranks(rules):
         if rule["type"] == "badge":
             rank = 0
         else:
-            levels = [MAP_DIFFICULTIES.index(name) for name in rule_difficulty(rule)]
-            # Doubled so a two-difficulty map lands between its neighbours.
-            rank = (2 * len(MAP_DIFFICULTIES) - 2 * sum(levels) / len(levels)
-                    if levels else None)
+            difficulty = rule_difficulty(rule)
+            rank = (3 * len(MAP_DIFFICULTIES) - difficulty_level(difficulty)
+                    if difficulty else None)
         # A role several rules grant goes where its highest one puts it.
         known = [r for r in (rank, ranks.get(role_id)) if r is not None]
         ranks[role_id] = min(known) if known else None
@@ -10357,7 +10371,7 @@ def describe_rule(rule, guild, *, admin=False, badge_names=None):
             condition = "Complete **Unknown map**"
         difficulty = rule_difficulty(rule)
         if difficulty:
-            condition += f"\n**Difficulty:** {' / '.join(difficulty)}"
+            condition += f"\n**Difficulty:** {difficulty}"
         elif admin:
             condition += "\n**Difficulty:** not set"
     else:
@@ -10546,12 +10560,11 @@ async def add_achievement(ctx, role, kind, value, difficulty):
                      f"`!achievements add {same.id} {kind} {value}`")
             return
 
-    levels = None
     if kind == "map":
         if difficulty:
-            levels, error = parse_difficulties(difficulty)
+            difficulty, error = parse_difficulty(difficulty)
         else:
-            levels, error = await post_difficulty(
+            difficulty, error = await post_difficulty(
                 guild, value, name, channel=ctx.channel)
             if error:
                 error += ("\n-# Fix the post, run this inside it, or put the "
@@ -10591,8 +10604,8 @@ async def add_achievement(ctx, role, kind, value, difficulty):
             "type": kind,
             "value": value,
         }
-        if levels:
-            rule["difficulty"] = levels
+        if difficulty:
+            rule["difficulty"] = difficulty
         state["rule"] = rule
         state["rules"] = rules + [rule]
         return state["rules"]
@@ -10628,7 +10641,7 @@ async def add_achievement(ctx, role, kind, value, difficulty):
     ), allowed_mentions=SILENT)
 
 async def save_difficulties(guild_id, found):
-    """Store {map ID: difficulties}. Returns (result, the guild's rules)."""
+    """Store {map ID: difficulty}. Returns (result, the guild's rules)."""
     state = {"rules": []}
 
     def mutate(rules):
@@ -10656,15 +10669,15 @@ async def admin_achievements_difficulty(ctx, map_id: int, *, difficulty: str = N
             await achievement_error(ctx, f"Map `{map_id}` isn't an achievement.")
             return
         if difficulty:
-            levels, error = parse_difficulties(difficulty)
+            difficulty, error = parse_difficulty(difficulty)
         else:
             entry = (await get_community_maps() or {}).get(map_id) or {}
-            levels, error = await post_difficulty(
+            difficulty, error = await post_difficulty(
                 ctx.guild, map_id, entry.get("Name"), channel=ctx.channel)
         if error:
             await achievement_error(ctx, error)
             return
-        result, rules = await save_difficulties(ctx.guild.id, {map_id: levels})
+        result, rules = await save_difficulties(ctx.guild.id, {map_id: difficulty})
         if result != "ok":
             await achievement_error(
                 ctx, f"Couldn't save the change ({result}). Check the logs.")
@@ -10674,7 +10687,7 @@ async def admin_achievements_difficulty(ctx, map_id: int, *, difficulty: str = N
             if ctx.guild.get_role(role_id) is not None:
                 problems.append(await order_achievement_roles(
                     ctx.guild, rules, only=role_id))
-    text = f"Map `{map_id}` is now **{' / '.join(levels)}**."
+    text = f"Map `{map_id}` is now **{difficulty}**."
     text += "".join(f"\n\n⚠️ {problem}" for problem in problems if problem)
     await ctx.send(view=simple_card(text, heading="✅ Difficulty saved"),
                    allowed_mentions=SILENT)
@@ -10697,12 +10710,12 @@ async def admin_achievements_sort(ctx):
             posts = await difficulty_posts(ctx.guild)
             for map_id in sorted(missing):
                 name = (maps_by_id.get(map_id) or {}).get("Name")
-                levels, error = await post_difficulty(
+                difficulty, error = await post_difficulty(
                     ctx.guild, map_id, name, posts=posts)
                 if error:
                     errors.append(f"- **{name or 'Unnamed'}** (`{map_id}`): {error}")
                 else:
-                    found[map_id] = levels
+                    found[map_id] = difficulty
         if found:
             result, rules = await save_difficulties(ctx.guild.id, found)
             if result != "ok":
