@@ -185,6 +185,9 @@ LINK_CODE_EXPIRATIONS_KEY = "CodeExpirations"
 # Discord role rules live here, keyed by guild.
 ROLES_DATASTORE = "Roles"
 ROLE_CONDITIONS = ("badge", "map")
+# Map achievement difficulties, easiest first. Spelled as the tags on the
+# forum where maps are requested; a map has one, or two that are neighbours.
+MAP_DIFFICULTIES = ("Easy", "Medium", "Hard", "Insane", "INHUMANE", "HOW")
 # Rewards !give can queue, mapped to the Main_Data category each one lands in.
 # The record carries that category rather than the word typed, so the in-game
 # giver can append straight to profile.Data[reward.Type].Owned without a
@@ -10078,6 +10081,220 @@ def visible_achievement_rules(rules):
     return [rule for rule in rules if rule.get("type") in ROLE_CONDITIONS]
 
 
+def order_difficulties(names):
+    """Difficulty names -> (canonical list easiest first, error text)."""
+    lookup = {name.lower(): index for index, name in enumerate(MAP_DIFFICULTIES)}
+    indexes = set()
+    for name in names:
+        index = lookup.get(name.strip().lower())
+        if index is None:
+            return None, (f"`{name}` isn't a difficulty. Use one or two of: "
+                          f"{', '.join(MAP_DIFFICULTIES)}.")
+        indexes.add(index)
+    ordered = [MAP_DIFFICULTIES[index] for index in sorted(indexes)]
+    if not ordered:
+        return None, "No difficulty given."
+    if len(ordered) > 2:
+        return None, f"A map has at most two difficulties, not {len(ordered)}."
+    if max(indexes) - min(indexes) > 1:
+        return None, (f"**{ordered[0]}** and **{ordered[1]}** aren't next to "
+                      f"each other, so a map can't be both.")
+    return ordered, None
+
+def parse_difficulties(text):
+    """"hard insane", "Hard/Insane" or "Hard, Insane" -> order_difficulties."""
+    return order_difficulties(re.findall(r"[^\s,/&+-]+", text))
+
+def rule_difficulty(rule):
+    """The rule's stored difficulties, or [] when none (or damaged)."""
+    stored = rule.get("difficulty")
+    if not isinstance(stored, list) or not stored:
+        return []
+    ordered, _ = order_difficulties([str(name) for name in stored])
+    return ordered or []
+
+def difficulty_tag_names(tags):
+    """The difficulties among a forum post's (or forum's) tags."""
+    known = {name.lower() for name in MAP_DIFFICULTIES}
+    return [tag.name for tag in tags if tag.name.strip().lower() in known]
+
+def is_difficulty_post(channel):
+    return (isinstance(channel, discord.Thread)
+            and isinstance(channel.parent, discord.ForumChannel)
+            and bool(difficulty_tag_names(channel.parent.available_tags)))
+
+async def difficulty_posts(guild):
+    """Every post, open or archived, in the forums with difficulty tags,
+    newest first. Forums the bot can't read are skipped."""
+    posts = {}
+    for forum in guild.forums:
+        if not difficulty_tag_names(forum.available_tags):
+            continue
+        for thread in forum.threads:
+            posts[thread.id] = thread
+        try:
+            async for thread in forum.archived_threads(limit=None):
+                posts.setdefault(thread.id, thread)
+        except discord.HTTPException as error:
+            print(f"Couldn't read archived posts in forum {forum.id}: {error}")
+    return sorted(posts.values(), key=lambda post: post.id, reverse=True)
+
+async def post_map_id(post):
+    """The map ID a request post names ("ID: 90150"), or None."""
+    message = post.starter_message
+    if message is None:
+        try:
+            # A forum post's first message shares the post's ID.
+            message = await post.fetch_message(post.id)
+        except discord.HTTPException:
+            return None
+    found = re.search(r"\bID\b\W*(\d+)", message.content, re.IGNORECASE)
+    return int(found.group(1)) if found else None
+
+async def find_map_post(posts, map_id, map_name):
+    """The request post for a map, or None. The title has to name the map;
+    the ID in the post then settles maps that share a name."""
+    wanted = " ".join((map_name or "").split()).casefold()
+    matches = []
+    for post in posts:
+        title = " ".join(post.name.split()).casefold()
+        exact = bool(wanted) and title == wanted
+        has_id = re.search(rf"(?<!\d){map_id}(?!\d)", title) is not None
+        if not (exact or has_id or (wanted and wanted in title)):
+            continue
+        if not has_id:
+            posted_id = await post_map_id(post)
+            if posted_id != map_id and not (exact and posted_id is None):
+                continue
+        matches.append(post)
+    # A map asked for twice: the accepted post is the one that counts.
+    accepted = [post for post in matches
+                if any("accepted" in tag.name.lower() for tag in post.applied_tags)]
+    return next(iter(accepted or matches), None)
+
+async def post_difficulty(guild, map_id, map_name, *, channel=None, posts=None):
+    """A map's difficulty from its request post: (difficulties, error text).
+    The post the command was sent in is used unless it's for another map."""
+    post = None
+    if channel is not None and is_difficulty_post(channel):
+        if await post_map_id(channel) in (None, map_id):
+            post = channel
+    if post is None:
+        if posts is None:
+            posts = await difficulty_posts(guild)
+        post = await find_map_post(posts, map_id, map_name)
+    if post is None:
+        return None, f"I couldn't find a request post for map `{map_id}`."
+    names = difficulty_tag_names(post.applied_tags)
+    if not names:
+        return None, f"{post.mention} has no difficulty tag."
+    ordered, error = order_difficulties(names)
+    return ordered, f"{post.mention}: {error}" if error else None
+
+def achievement_role_ranks(rules):
+    """{role ID: rank}, lowest rank nearest the top of the role list: badges
+    0, then maps hardest first. None is a map with no difficulty stored."""
+    ranks = {}
+    for rule in visible_achievement_rules(rules):
+        role_id = rule_role_id(rule)
+        if role_id is None or role_id in SYNC_CATEGORY_ROLE_IDS:
+            continue
+        if rule["type"] == "badge":
+            rank = 0
+        else:
+            levels = [MAP_DIFFICULTIES.index(name) for name in rule_difficulty(rule)]
+            # Doubled so a two-difficulty map lands between its neighbours.
+            rank = (2 * len(MAP_DIFFICULTIES) - 2 * sum(levels) / len(levels)
+                    if levels else None)
+        # A role several rules grant goes where its highest one puts it.
+        known = [r for r in (rank, ranks.get(role_id)) if r is not None]
+        ranks[role_id] = min(known) if known else None
+    return ranks
+
+def arrange_achievement_roles(order, ranks, *, only=None):
+    """`order` (roles, top first) with the achievement roles put in place.
+
+    `only` moves that one role ID and leaves the rest as they are; without
+    it they are all gathered under the achievements header, maps without a
+    difficulty last. Returns None when there's nothing to place them by.
+    """
+    header = next((index for index, role in enumerate(order)
+                   if role.id in SYNC_CATEGORY_ROLE_IDS
+                   and "achievement" in role.name.lower()), None)
+    header_id = order[header].id if header is not None else None
+
+    if only is not None:
+        moving = [role for role in order if role.id == only]
+        rest = [role for role in order if role.id != only]
+        rank = ranks.get(only)
+        placed = [(index, ranks[role.id]) for index, role in enumerate(rest)
+                  if role.id in ranks]
+        last = float("inf")
+        rank = last if rank is None else rank
+        above = [i for i, r in placed if (last if r is None else r) <= rank]
+        below = [i for i, r in placed if (last if r is None else r) > rank]
+        if above:
+            at = above[-1] + 1
+        elif below:
+            at = below[0]
+        else:
+            at = None
+    else:
+        moving = sorted(
+            (role for role in order if role.id in ranks),
+            key=lambda role: (ranks[role.id] is None, ranks[role.id] or 0),
+        )
+        rest = [role for role in order if role.id not in ranks]
+        # Without a header the block starts where its top role already is.
+        at = next((index for index, role in enumerate(order)
+                   if role.id in ranks), None)
+
+    if header_id is not None and (only is None or at is None):
+        at = next(i for i, role in enumerate(rest) if role.id == header_id) + 1
+    if at is None or not moving:
+        return None
+    return rest[:at] + moving + rest[at:]
+
+async def order_achievement_roles(guild, rules, *, only=None):
+    """Apply arrange_achievement_roles in Discord. Returns a problem, or None."""
+    # Read fresh: creating a role shifts the others and the cache lags.
+    try:
+        fetched = await guild.fetch_roles()
+    except discord.HTTPException as error:
+        return f"Couldn't order the roles — {error}."
+    order = sorted((role for role in fetched if not role.is_default()),
+                   key=lambda role: (role.position, role.id), reverse=True)
+    arranged = arrange_achievement_roles(
+        order, achievement_role_ranks(rules), only=only)
+    if arranged is None:
+        return ("There's no achievements header or other achievement role to "
+                "place it by, so I left it where it was.")
+    moved = [index for index, role in enumerate(order)
+             if arranged[index].id != role.id]
+    if not moved:
+        return None
+    top_id = guild.me.top_role.id
+    mine = next((i for i, role in enumerate(order) if role.id == top_id), None)
+    if mine is None or moved[0] <= mine:
+        return ("The achievement roles reach above my own role, so I couldn't "
+                "order them. Move my role up and run `!achievements sort`.")
+    # Only from the highest role that changes place; those above stay put.
+    current = {role.id: role.position for role in fetched}
+    positions = {}
+    for index in range(moved[0], len(arranged)):
+        role, position = arranged[index], len(arranged) - index
+        if current[role.id] != position:
+            positions[role] = position
+    if not positions:
+        return None
+    try:
+        await guild.edit_role_positions(positions=positions,
+                                        reason="Achievement role order")
+    except discord.HTTPException as error:
+        return f"Couldn't order the roles — {error}."
+    return None
+
+
 def badge_link_parts(name):
     """Keep emoji beside, but outside, a Components V2 Markdown link."""
     name = " ".join(str(name).split())
@@ -10139,6 +10356,11 @@ def describe_rule(rule, guild, *, admin=False, badge_names=None):
             condition = f"Complete **[map #{map_id}]({play_url})**"
         else:
             condition = "Complete **Unknown map**"
+        difficulty = rule_difficulty(rule)
+        if difficulty:
+            condition += f"\n**Difficulty:** {' / '.join(difficulty)}"
+        elif admin:
+            condition += "\n**Difficulty:** not set"
     else:
         condition = "⚠️ Unknown requirement"
     lines = []
@@ -10147,13 +10369,18 @@ def describe_rule(rule, guild, *, admin=False, badge_names=None):
     lines.extend((f"**Role:** {role_text}", f"**Requirement:** {condition}"))
     return "\n".join(lines)
 
+ACHIEVEMENTS_ADD_USAGE = "!achievements add [@Role] <map|badge> <ID> [difficulty]"
+
+# Discord allows 4,000 characters of text in one card.
+ROLE_RULES_PER_PAGE = 10
+
 def build_role_rules_view(rules, guild, *, admin=False, badge_names=None):
     """The server's achievement roles and what earns each."""
     if not rules:
         text = "No achievement roles are configured yet."
         if admin:
             text += (
-                "\n-# Add: `!achievements add @Role <map|badge> <ID>`"
+                f"\n-# Add: `{ACHIEVEMENTS_ADD_USAGE}`"
             )
         return simple_card(
             text,
@@ -10161,38 +10388,24 @@ def build_role_rules_view(rules, guild, *, admin=False, badge_names=None):
             colour=discord.Color.greyple(),
         )
 
-    container = discord.ui.Container(accent_colour=PROFILE_COLOR)
-    container.add_item(discord.ui.TextDisplay(
-        f"## 💎 Achievement Roles\n-# {len(rules)} available"
-    ))
-    container.add_item(discord.ui.Separator())
-    container.add_item(discord.ui.TextDisplay(
-        "\n\n".join(
-            describe_rule(
-                rule, guild, admin=admin, badge_names=badge_names
-            )
-            for rule in rules
-        )
-    ))
-    container.add_item(discord.ui.Separator(
-        visible=False, spacing=discord.SeparatorSpacing.small
-    ))
     if admin:
+        # PagedListView makes the footer's first line small text.
         footer = (
-            "-# Remove: `!achievements remove <rule ID>`\n"
-            "-# Add: `!achievements add @Role <map|badge> <ID>`"
+            "Remove: `!achievements remove <rule ID>`\n"
+            f"-# Add: `{ACHIEVEMENTS_ADD_USAGE}`\n"
+            "-# Set a map's difficulty: `!achievements difficulty <map ID> [difficulty]`\n"
+            "-# Fill in difficulties and order the roles: `!achievements sort`"
         )
     else:
-        footer = "-# Use `/sync` to update your roles."
-    container.add_item(discord.ui.TextDisplay(footer))
-
-    note = dev_universe_note()
-    if note:
-        container.add_item(discord.ui.TextDisplay(note))
-
-    view = discord.ui.LayoutView(timeout=None)
-    view.add_item(container)
-    return view
+        footer = "Use `/sync` to update your roles."
+    return PagedListView(
+        "💎 Achievement Roles",
+        [describe_rule(rule, guild, admin=admin, badge_names=badge_names) + "\n"
+         for rule in rules],
+        subtitle=f"{len(rules)} available",
+        footer=footer,
+        per_page=ROLE_RULES_PER_PAGE,
+    )
 
 async def achievements_card_for(ctx, username):
     """The badges and achievements card for a Roblox username, or the
@@ -10237,12 +10450,13 @@ async def achievements_slash_command(
         )
 
 # Listed in /help (the slash command is tree-only, so this is its entry);
-# add and remove are admin-only.
+# everything that changes the roles is admin-only.
 @bot.group(name="achievements", invoke_without_command=True,
            description="See which badges and achievements a player has earned")
 async def admin_achievements(ctx, username: str = None):
     """!achievements [username]: the badges and achievements card, as
-    /achievements. `rules`, `add` and `remove` manage the roles."""
+    /achievements. `rules`, `add`, `remove`, `difficulty`
+    and `sort` manage the roles."""
     async with ctx.typing():
         view = await achievements_card_for(ctx, username)
     if view is not None:
@@ -10257,42 +10471,118 @@ async def admin_achievements_rules(ctx):
     async with ctx.typing():
         rules = visible_achievement_rules(await fetch_role_rules(ctx.guild.id))
         badge_names = await role_rule_badge_names(rules)
-    await ctx.send(
-        view=build_role_rules_view(
-            rules, ctx.guild, admin=ctx.author.id == ADMIN_USER_ID,
-            badge_names=badge_names,
-        ),
-        allowed_mentions=SILENT,
+    view = build_role_rules_view(
+        rules, ctx.guild, admin=ctx.author.id == ADMIN_USER_ID,
+        badge_names=badge_names,
     )
+    message = await ctx.send(view=view, allowed_mentions=SILENT)
+    if isinstance(view, PagedListView):
+        view.message = message
+
+async def achievement_error(ctx, text):
+    await ctx.send(view=simple_card(text, colour=discord.Color.red()),
+                   allowed_mentions=SILENT)
 
 @admin_achievements.command(name="add")
 @is_admin()
-async def admin_achievements_add(ctx, role: discord.Role, condition: str, value: int):
-    """!achievements add <@role> <badge|map> <id>"""
+async def admin_achievements_add(ctx, role: Optional[discord.Role],
+                                 condition: str, value: str, *,
+                                 difficulty: str = None):
+    """!achievements add [@role] <badge|map> <id> [difficulty]
+
+    Without a role, one is created with the map's or badge's name. Without a
+    difficulty, a map's comes from the tags on its request post.
+    """
     kind = condition.strip().lower()
     if kind not in ROLE_CONDITIONS:
-        await ctx.send(view=simple_card(
-            f"Condition must be one of: {', '.join(ROLE_CONDITIONS)}.",
-            colour=discord.Color.red(),
-        ))
+        await achievement_error(
+            ctx, f"Condition must be one of: {', '.join(ROLE_CONDITIONS)}.\n"
+                 f"-# `{ACHIEVEMENTS_ADD_USAGE}`")
+        return
+    if not (value.isascii() and value.isdigit()):
+        await achievement_error(
+            ctx, f"`{value}` isn't a {kind} ID.\n-# `{ACHIEVEMENTS_ADD_USAGE}`")
+        return
+    if kind == "badge" and difficulty:
+        await achievement_error(ctx, "Only maps have a difficulty.")
+        return
+    if ctx.guild is None:
+        await achievement_error(ctx, "This command only works inside a server.")
+        return
+    if role is not None and manageable_role(ctx.guild, role.id) is None:
+        await achievement_error(
+            ctx, f"I can't manage {role.mention} — it's above me in the role "
+                 f"list, or I'm missing Manage Roles.")
+        return
+    if role is None and not ctx.guild.me.guild_permissions.manage_roles:
+        await achievement_error(ctx, "I need **Manage Roles** to create the role.")
         return
 
-    if manageable_role(ctx.guild, role.id) is None:
-        await ctx.send(view=simple_card(
-            f"I can't manage {role.mention} — it's above me in the role list, "
-            f"or I'm missing Manage Roles.",
-            colour=discord.Color.red(),
-        ), allowed_mentions=SILENT)
-        return
+    async with ctx.typing():
+        await add_achievement(ctx, role, kind, int(value), difficulty)
 
-    state = {"duplicate": False, "rule": None}
+async def add_achievement(ctx, role, kind, value, difficulty):
+    """The rest of !achievements add, once its arguments make sense."""
+    guild = ctx.guild
+    name = None
+    if kind == "map":
+        name = ((await get_community_maps() or {}).get(value) or {}).get("Name")
+    elif role is None:
+        name = next((badge_display_name(badge)
+                     for badge in await fetch_universe_badges()
+                     if badge.get("id") == value), None)
+    name = " ".join(str(name or "").split())[:100]
+
+    if role is None:
+        if not name:
+            await achievement_error(
+                ctx, f"I couldn't find {kind} `{value}`, so I have no name for "
+                     f"its role. Check the ID, or pass a role.")
+            return
+        same = next((r for r in guild.roles
+                     if r.name.casefold() == name.casefold()), None)
+        if same is not None:
+            await achievement_error(
+                ctx, f"There's already a role called {same.mention}. To use it: "
+                     f"`!achievements add {same.id} {kind} {value}`")
+            return
+
+    levels = None
+    if kind == "map":
+        if difficulty:
+            levels, error = parse_difficulties(difficulty)
+        else:
+            levels, error = await post_difficulty(
+                guild, value, name, channel=ctx.channel)
+            if error:
+                error += ("\n-# Fix the post, run this inside it, or put the "
+                          "difficulty at the end of the command.")
+        if error:
+            await achievement_error(ctx, error)
+            return
+
+    created = role is None
+    if created:
+        try:
+            role = await guild.create_role(
+                name=name, reason=f"Achievement for {kind} {value}")
+        except discord.HTTPException as error:
+            await achievement_error(ctx, f"Couldn't create the role — {error}.")
+            return
+
+    state = {"duplicate": None, "rule": None, "rules": []}
 
     def mutate(rules):
+        state["duplicate"] = None
         for existing in rules:
-            if (rule_role_id(existing) == role.id
-                    and existing.get("type") == kind
-                    and existing.get("value") == value):
-                state["duplicate"] = True
+            # A new role for something that already has one is a duplicate too,
+            # unless that one was deleted.
+            existing_id = rule_role_id(existing)
+            if (existing.get("type") == kind and existing.get("value") == value
+                    and (existing_id == role.id
+                         or created and existing_id is not None
+                         and guild.get_role(existing_id) is not None)):
+                state["duplicate"] = existing
                 return None
         rule = {
             "id": secrets.token_hex(3),
@@ -10302,28 +10592,141 @@ async def admin_achievements_add(ctx, role: discord.Role, condition: str, value:
             "type": kind,
             "value": value,
         }
+        if levels:
+            rule["difficulty"] = levels
         state["rule"] = rule
-        return rules + [rule]
+        state["rules"] = rules + [rule]
+        return state["rules"]
 
-    async with ctx.typing():
-        result = await save_role_rules(ctx.guild.id, mutate)
+    result = await save_role_rules(guild.id, mutate)
 
-    if state["duplicate"]:
-        await ctx.send(view=simple_card("That exact rule already exists.",
-                                        colour=discord.Color.greyple()))
+    if state["duplicate"] is not None or result != "ok":
+        if created:
+            try:
+                await role.delete(reason="Its achievement wasn't saved")
+            except discord.HTTPException as error:
+                print(f"Couldn't delete unused role {role.id}: {error}")
+        if state["duplicate"] is not None:
+            await ctx.send(view=simple_card(
+                "That achievement already exists.\n\n"
+                + describe_rule(state["duplicate"], guild, admin=True),
+                colour=discord.Color.greyple()), allowed_mentions=SILENT)
+        else:
+            await achievement_error(
+                ctx, f"Couldn't save the rule ({result}). Check the logs.")
         return
-    if result != "ok":
-        await ctx.send(view=simple_card(
-            f"Couldn't save the rule ({result}). Check the logs.",
-            colour=discord.Color.red(),
-        ))
-        return
+
+    problem = await order_achievement_roles(guild, state["rules"], only=role.id)
     badge_names = await role_rule_badge_names([state["rule"]])
+    text = describe_rule(state["rule"], guild, admin=True, badge_names=badge_names)
+    if problem:
+        text += f"\n\n⚠️ {problem}"
+    if None in achievement_role_ranks(state["rules"]).values():
+        text += ("\n-# Some maps have no difficulty yet, so the order may be "
+                 "off. `!achievements sort` fills them in.")
     await ctx.send(view=simple_card(
-        describe_rule(
-            state["rule"], ctx.guild, admin=True, badge_names=badge_names
-        ),
-        heading="✅ Rule added",
+        text, heading="✅ Role created and rule added" if created else "✅ Rule added",
+    ), allowed_mentions=SILENT)
+
+async def save_difficulties(guild_id, found):
+    """Store {map ID: difficulties}. Returns (result, the guild's rules)."""
+    state = {"rules": []}
+
+    def mutate(rules):
+        state["rules"] = [
+            {**rule, "difficulty": found[rule["value"]]}
+            if rule.get("type") == "map" and rule.get("value") in found else rule
+            for rule in rules
+        ]
+        return state["rules"]
+
+    return await save_role_rules(guild_id, mutate), state["rules"]
+
+@admin_achievements.command(name="difficulty")
+@is_admin()
+async def admin_achievements_difficulty(ctx, map_id: int, *, difficulty: str = None):
+    """!achievements difficulty <map id> [difficulty]: from its post if omitted"""
+    if ctx.guild is None:
+        await achievement_error(ctx, "This command only works inside a server.")
+        return
+    async with ctx.typing():
+        rules = await fetch_role_rules(ctx.guild.id)
+        mine = [rule for rule in rules
+                if rule.get("type") == "map" and rule.get("value") == map_id]
+        if not mine:
+            await achievement_error(ctx, f"Map `{map_id}` isn't an achievement.")
+            return
+        if difficulty:
+            levels, error = parse_difficulties(difficulty)
+        else:
+            entry = (await get_community_maps() or {}).get(map_id) or {}
+            levels, error = await post_difficulty(
+                ctx.guild, map_id, entry.get("Name"), channel=ctx.channel)
+        if error:
+            await achievement_error(ctx, error)
+            return
+        result, rules = await save_difficulties(ctx.guild.id, {map_id: levels})
+        if result != "ok":
+            await achievement_error(
+                ctx, f"Couldn't save the change ({result}). Check the logs.")
+            return
+        problems = []
+        for role_id in {rule_role_id(rule) for rule in mine} - {None}:
+            if ctx.guild.get_role(role_id) is not None:
+                problems.append(await order_achievement_roles(
+                    ctx.guild, rules, only=role_id))
+    text = f"Map `{map_id}` is now **{' / '.join(levels)}**."
+    text += "".join(f"\n\n⚠️ {problem}" for problem in problems if problem)
+    await ctx.send(view=simple_card(text, heading="✅ Difficulty saved"),
+                   allowed_mentions=SILENT)
+
+@admin_achievements.command(name="sort")
+@is_admin()
+async def admin_achievements_sort(ctx):
+    """!achievements sort: fill in missing difficulties and order every role"""
+    if ctx.guild is None:
+        await achievement_error(ctx, "This command only works inside a server.")
+        return
+    async with ctx.typing():
+        rules = await fetch_role_rules(ctx.guild.id)
+        missing = {rule["value"] for rule in rules
+                   if rule.get("type") == "map" and rule.get("value") is not None
+                   and not rule_difficulty(rule)}
+        found, errors = {}, []
+        if missing:
+            maps_by_id = await get_community_maps() or {}
+            posts = await difficulty_posts(ctx.guild)
+            for map_id in sorted(missing):
+                name = (maps_by_id.get(map_id) or {}).get("Name")
+                levels, error = await post_difficulty(
+                    ctx.guild, map_id, name, posts=posts)
+                if error:
+                    errors.append(f"- **{name or 'Unnamed'}** (`{map_id}`): {error}")
+                else:
+                    found[map_id] = levels
+        if found:
+            result, rules = await save_difficulties(ctx.guild.id, found)
+            if result != "ok":
+                await achievement_error(
+                    ctx, f"Couldn't save the difficulties ({result}). Check the logs.")
+                return
+        problem = await order_achievement_roles(ctx.guild, rules)
+
+    lines = [f"⚠️ {problem}" if problem else
+             "The roles are in order: badges, then maps from hardest to easiest."]
+    if found:
+        lines.append(f"Filled in {len(found)} difficult"
+                     f"{'y' if len(found) == 1 else 'ies'} from the forum.")
+    if errors:
+        shown = errors[:15]
+        if len(errors) > len(shown):
+            shown.append(f"- and {len(errors) - len(shown)} more")
+        lines.append("Still without a difficulty, so placed last:\n"
+                     + "\n".join(shown)
+                     + "\n-# Set one with `!achievements difficulty <map ID> <difficulty>`.")
+    await ctx.send(view=simple_card(
+        "\n\n".join(lines), heading="↕️ Achievement roles",
+        colour=discord.Color.orange() if problem or errors else PROFILE_COLOR,
     ), allowed_mentions=SILENT)
 
 @admin_achievements.command(name="remove")
