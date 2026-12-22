@@ -4078,25 +4078,6 @@ DIFFICULTY_COLORS = {
 NO_DIFFICULTY_COLORS = ("#A6B4C8", "#5A6A85")
 
 
-@functools.lru_cache(maxsize=1)
-def sunburst():
-    """White 10deg rays every 20deg, 380px across, fading out from 94px to
-    188px off the centre (the mask's 35% and 70% of the corner distance)."""
-    size = 380
-
-    def paint(draw, k):
-        for angle in range(0, 360, 20):
-            # CSS conic gradients start at the top, Pillow's angles at 3 o'clock.
-            draw.pieslice((0, 0, size * k, size * k), angle - 90, angle - 80, fill=255)
-
-    rays = shape_mask(size, size, paint)
-    fade = Image.radial_gradient("L").resize(rays.size, Image.BILINEAR).point(
-        lambda v: round(255 * 0.22 * min(1, max(0, (188 - v / 255 * 190) / 94))))
-    layer = Image.new("RGBA", rays.size, (255, 255, 255, 0))
-    layer.putalpha(ImageChops.multiply(rays, fade))
-    return layer
-
-
 def is_full_disc(icon):
     """Whether badge art fills its circle, rather than being a cut-out
     shape on a transparent background."""
@@ -4109,10 +4090,8 @@ def is_full_disc(icon):
 
 
 def draw_achievement_ring(canvas, icon, unlocked):
-    """The badge art in its ring: solid yellow over a sunburst when
-    unlocked, dashed white with greyed art when not."""
-    if unlocked:
-        place(canvas, sunburst(), -5, 25, 380, 380)
+    """The badge art in its ring: solid yellow when unlocked,
+    dashed white with greyed art when not."""
     ring = badge_outline("circle", not unlocked, rgba("#FFD64F") if unlocked else WHITE,
                          RING_SIZE)
     layer = Image.new("RGBA", ring.size, (0, 0, 0, 0))
