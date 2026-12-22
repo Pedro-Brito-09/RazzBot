@@ -188,6 +188,8 @@ ROLE_CONDITIONS = ("badge", "map")
 # Map achievement difficulties, easiest first. Spelled as the tags on the
 # forum where maps are requested; a map has one, or two that are neighbours.
 MAP_DIFFICULTIES = ("Easy", "Medium", "Hard", "Insane", "INHUMANE", "HOW")
+# The forum those requests are posted in.
+ACHIEVEMENT_FORUM_ID = 1537471287260090408
 # Rewards !give can queue, mapped to the Main_Data category each one lands in.
 # The record carries that category rather than the word typed, so the in-game
 # giver can append straight to profile.Data[reward.Type].Owned without a
@@ -10114,29 +10116,26 @@ def rule_difficulty(rule):
     return ordered or []
 
 def difficulty_tag_names(tags):
-    """The difficulties among a forum post's (or forum's) tags."""
+    """The difficulties among a forum post's tags."""
     known = {name.lower() for name in MAP_DIFFICULTIES}
     return [tag.name for tag in tags if tag.name.strip().lower() in known]
 
 def is_difficulty_post(channel):
     return (isinstance(channel, discord.Thread)
-            and isinstance(channel.parent, discord.ForumChannel)
-            and bool(difficulty_tag_names(channel.parent.available_tags)))
+            and channel.parent_id == ACHIEVEMENT_FORUM_ID)
 
 async def difficulty_posts(guild):
-    """Every post, open or archived, in the forums with difficulty tags,
-    newest first. Forums the bot can't read are skipped."""
-    posts = {}
-    for forum in guild.forums:
-        if not difficulty_tag_names(forum.available_tags):
-            continue
-        for thread in forum.threads:
-            posts[thread.id] = thread
-        try:
-            async for thread in forum.archived_threads(limit=None):
-                posts.setdefault(thread.id, thread)
-        except discord.HTTPException as error:
-            print(f"Couldn't read archived posts in forum {forum.id}: {error}")
+    """Every post in the achievement forum, open or archived, newest first."""
+    forum = guild.get_channel(ACHIEVEMENT_FORUM_ID)
+    if not isinstance(forum, discord.ForumChannel):
+        print(f"Achievement forum {ACHIEVEMENT_FORUM_ID} not found in {guild.id}")
+        return []
+    posts = {thread.id: thread for thread in forum.threads}
+    try:
+        async for thread in forum.archived_threads(limit=None):
+            posts.setdefault(thread.id, thread)
+    except discord.HTTPException as error:
+        print(f"Couldn't read archived posts in forum {forum.id}: {error}")
     return sorted(posts.values(), key=lambda post: post.id, reverse=True)
 
 async def post_map_id(post):

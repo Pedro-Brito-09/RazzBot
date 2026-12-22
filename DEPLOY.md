@@ -135,8 +135,8 @@ can't manage.
 
 `!achievements add` reads a map's difficulty from the tags on its forum request
 post, so the bot also needs View Channel and Read Message History on that forum.
-The forum is found by its tags, which must be named Easy, Medium, Hard, Insane,
-INHUMANE and HOW.
+The forum is `ACHIEVEMENT_FORUM_ID` in `bot.py`, and its difficulty tags must be
+named Easy, Medium, Hard, Insane, INHUMANE and HOW.
 
 Every command also has a prefix-only `!dev_` twin that runs against the test
 universe in `DEV_UNIVERSE_ID` (`!dev_map`, `!dev_cup`, `!dev_deletemap`, ...).
