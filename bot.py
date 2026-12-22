@@ -10486,15 +10486,21 @@ def match_achievements(achievements, query):
             or [item for item, names in keyed if any(key in name for name in names)])
 
 async def fetch_badge_award(user_id, badge_id):
-    """(owned, "Nov 18, 2026" or None) for one player and badge."""
+    """(owned, "Nov 18, 2026" or None) for one player and badge.
+
+    The date comes from Open Cloud's inventory: badges.roblox.com stopped
+    giving award dates without a login in March 2026. A private inventory
+    has none to read, so ownership then falls back to is-owned.
+    """
     data = await request_json(
-        f"https://badges.roblox.com/v1/users/{user_id}/badges/awarded-dates"
-        f"?badgeIds={badge_id}", label="fetch_badge_award")
-    award = next(iter((data or {}).get("data") or []), None)
+        f"https://apis.roblox.com/cloud/v2/users/{user_id}/inventory-items"
+        f"?maxPageSize=1&filter=badgeIds={badge_id}",
+        headers={"x-api-key": API_KEY}, label="fetch_badge_award")
+    award = next(iter((data or {}).get("inventoryItems") or []), None)
     if award is None:
         return await player_owns_badge(user_id, badge_id), None
     try:
-        day = datetime.strptime(str(award.get("awardedDate"))[:10], "%Y-%m-%d")
+        day = datetime.strptime(str(award.get("addTime"))[:10], "%Y-%m-%d")
     except ValueError:
         return True, None
     return True, f"{day:%b} {day.day}, {day.year}"
