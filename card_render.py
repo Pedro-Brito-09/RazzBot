@@ -3217,16 +3217,16 @@ POOL_TILTS = (-2, 1.5, -1.5, 2, -1)
 POOL_TITLE_SIZE, POOL_TITLE_MIN, POOL_TITLE_GAP = 42, 30, 16
 
 
-def pool_backdrop(card_height=POOL_HEIGHT, hill_top=POOL_HILL_TOP):
-    canvas = vertical_gradient(px(POOL_WIDTH), px(card_height), POOL_SKY)
-    height = card_height - hill_top
+def pool_backdrop():
+    canvas = vertical_gradient(px(POOL_WIDTH), px(POOL_HEIGHT), POOL_SKY)
+    height = POOL_HEIGHT - POOL_HILL_TOP
 
     def paint(draw, k):
         draw.ellipse((-60 * k, 0, (1080 - 60) * k, 190 * k), fill=255)
 
     hill = solid(POOL_WIDTH, height, rgba("#4F8E3A"))
     hill.putalpha(shape_mask(POOL_WIDTH, height, paint))
-    canvas.alpha_composite(hill, (0, px(hill_top)))
+    canvas.alpha_composite(hill, (0, px(POOL_HILL_TOP)))
     return canvas
 
 
@@ -4059,9 +4059,6 @@ def render_bracket_card(**fields):
 # ---------------------------------------------------------------- achievement card
 
 ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT = 960, 460
-# The pool card's hill, 10px lower: bottom -130px.
-ACHIEVEMENT_HILL_TOP = ACHIEVEMENT_HEIGHT + 130 - 190
-ACHIEVEMENT_INK = "#2160B8"
 # The text column is centred between top 50px and bottom 70px, with 14px gaps.
 ACHIEVEMENT_TOP, ACHIEVEMENT_BOTTOM, ACHIEVEMENT_GAP = 50, 390, 14
 ACHIEVEMENT_RIGHT = ACHIEVEMENT_WIDTH - 28
@@ -4208,7 +4205,7 @@ def wrap_lines(text, face, size, room, max_lines):
     return [_cut(line, font, room) for line in lines]
 
 
-def draw_achievement_progress(canvas, left, top, current, goal):
+def draw_achievement_progress(canvas, left, top, current, goal, ink):
     """"Progress", "312 / 500" and the bar under them: 470 x 62."""
     width, bar_height, fill_height = 470, 34, 24
     outline = rgba("#5E37B8")
@@ -4216,9 +4213,8 @@ def draw_achievement_progress(canvas, left, top, current, goal):
     style = dict(line_height=1, stroke=6, stroke_color=outline)
     big = Text(format_count(current), DISPLAY, 24, **style)
     small = Text(f" / {format_count(goal)}", DISPLAY, 18, **style)
-    label = Text("Progress", HAND, 20, line_height=1, stroke_color=rgba(ACHIEVEMENT_INK),
-                 shadow=2)
-    label.draw(draw, left, top + big.baseline - label.baseline)
+    label = Text("Progress", HAND, 20, line_height=1, stroke=4, stroke_color=ink)
+    draw_glowing_text(canvas, [(label, left, top + big.baseline - label.baseline)], ink)
     small.draw(draw, left + width - small.width, top + big.baseline - small.baseline)
     big.draw(draw, left + width - small.width - big.width, top)
 
@@ -4247,13 +4243,12 @@ def draw_achievement_progress(canvas, left, top, current, goal):
     place(canvas, with_drop_shadow(bar, 4), left, top + 24 + 4, width, bar_height, rotate=-0.8)
 
 
-def achievement_stats(stats, room):
+def achievement_stats(stats, room, ink):
     """The strips' (caption, value, fill) Texts, sized down together until
     the row fits the column."""
     for size in range(25, 13, -1):
         laid_out = [
-            (Text(caption, HAND, 18, line_height=1, stroke_color=rgba(ACHIEVEMENT_INK),
-                  shadow=2),
+            (Text(caption, HAND, 18, line_height=1, stroke=4, stroke_color=ink),
              Text(value, DISPLAY, size, stroke=6, stroke_color=rgba(dark)), fill)
             for caption, value, fill, dark in stats]
         widths = [max(6 + caption.width, 40 + value.width) for caption, value, _ in laid_out]
@@ -4283,7 +4278,10 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
                              completions=None):
     is_map = map_name is not None
     unlocked = unlocked or is_map
-    canvas = pool_backdrop(ACHIEVEMENT_HEIGHT, ACHIEVEMENT_HILL_TOP)
+    avatar = open_image(avatar_png)
+    # The other cards' gradient, from the player's avatar colours.
+    canvas, ink = player_backdrop(username, avatar, None,
+                                  ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT)
     if is_map:
         draw_achievement_map(canvas, map_name, open_image(thumbnail_png))
         tier = (difficulty or "").lower().split()
@@ -4301,20 +4299,20 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
             stats.append(("Owners", format_count(owners), "#8BE04E", "#3F8F1E"))
         kicker = f"Achievement · {category}" if category else "Achievement"
         progress = None if unlocked else progress
-    draw_achievement_player(canvas, username, open_image(avatar_png))
+    draw_achievement_player(canvas, username, avatar)
 
     left = 404 if is_map else 372
     room = ACHIEVEMENT_RIGHT - left
-    label = Text(kicker, HAND, 22, line_height=1, stroke_color=rgba(ACHIEVEMENT_INK), shadow=2)
+    label = Text(kicker, HAND, 22, line_height=1, stroke=4, stroke_color=ink)
     fill, dark = ("#FFD64F", "#A87A00") if unlocked else ("#D9DEE8", "#6A7890")
     style = dict(line_height=1, stroke=9, stroke_color=rgba(dark), shadow=4)
     text = drawable_text(name or "", DISPLAY) or "Achievement"
     title = (fit_text(text, DISPLAY, 48, room - 76, min_size=28, **style)
              or ellipsize(text, DISPLAY, 28, room - 76, **style))
-    lines = [Text(line, HAND, 28, line_height=1.15) for line in wrap_lines(
+    lines = [Text(line, HAND, 28, line_height=1.15, stroke=5, stroke_color=ink) for line in wrap_lines(
         drawable_text(description or "", HAND), HAND, 28, min(520, room),
         2 if progress else 3)]
-    laid_out, widths = achievement_stats(stats, room)
+    laid_out, widths = achievement_stats(stats, room, ink)
 
     title_height = 12 + 48 + 6
     lines_height = sum(line.height for line in lines)
@@ -4325,7 +4323,7 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
     top = (ACHIEVEMENT_TOP + ACHIEVEMENT_BOTTOM - sum(heights)
            - ACHIEVEMENT_GAP * (len(heights) - 1)) / 2
 
-    label.draw(ImageDraw.Draw(canvas), left, top)
+    draw_glowing_text(canvas, [(label, left, top)], ink)
     top += 22 + ACHIEVEMENT_GAP
     title_width = title.width + 76
     body = strip(title_width, title_height, rgba(fill), CLIP_BANNER,
@@ -4334,11 +4332,10 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
     top += title_height + ACHIEVEMENT_GAP
     if lines:
         draw_glowing_text(canvas, [(line, left, top + index * line.height)
-                                   for index, line in enumerate(lines)],
-                          rgba(ACHIEVEMENT_INK))
+                                   for index, line in enumerate(lines)], ink)
         top += lines_height + ACHIEVEMENT_GAP
     if progress:
-        draw_achievement_progress(canvas, left, top, *progress)
+        draw_achievement_progress(canvas, left, top, *progress, ink)
         top += 62 + ACHIEVEMENT_GAP
     draw_achievement_stats(canvas, left, top + 4, laid_out, widths)
     return clip_to(canvas, rounded_mask(ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT, 24))
