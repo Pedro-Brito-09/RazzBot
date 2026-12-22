@@ -4091,17 +4091,19 @@ def is_full_disc(icon):
 
 def draw_achievement_ring(canvas, icon, unlocked):
     """The badge art in its ring: solid yellow when unlocked,
-    dashed white with greyed art when not."""
-    ring = badge_outline("circle", not unlocked, rgba("#FFD64F") if unlocked else WHITE,
+    dashed white with greyed art when not, solid white when there's no
+    player to say (None)."""
+    locked = unlocked is False
+    ring = badge_outline("circle", locked, rgba("#FFD64F") if unlocked else WHITE,
                          RING_SIZE)
     layer = Image.new("RGBA", ring.size, (0, 0, 0, 0))
     if icon is None or is_full_disc(icon):
         # Art with its own background, cut round.
         size = RING_DISC
         if icon is None:
-            art = badge_placeholder(size, True, rgba(BADGE_COLORS[0]), not unlocked)
+            art = badge_placeholder(size, True, rgba(BADGE_COLORS[0]), locked)
         else:
-            art = badge_icon(icon, size, True, not unlocked)
+            art = badge_icon(icon, size, True, locked)
         inset = (RING_SIZE - size) / 2
         layer.alpha_composite(art, (px(inset), px(inset)))
         layer.alpha_composite(ring)
@@ -4111,7 +4113,7 @@ def draw_achievement_ring(canvas, icon, unlocked):
         scale = px(RING_ART) / max(icon.size)
         art = icon.resize((max(1, round(icon.width * scale)),
                            max(1, round(icon.height * scale))), Image.LANCZOS)
-        if unlocked:
+        if not locked:
             art = with_drop_shadow(art, 5, color=(20, 20, 60, 56))
         else:
             grey = art.convert("L").point(lambda v: min(255, round(v * 1.1)))
@@ -4233,17 +4235,20 @@ def draw_achievement_stats(canvas, left, top, laid_out, widths):
         left += width + 14
 
 
-def compose_achievement_card(*, username, avatar_png=None, name, description="",
+def compose_achievement_card(*, username=None, avatar_png=None, background_png=None,
+                             name, description="",
                              category=None, unlocked=True, icon_png=None,
                              unlocked_date=None, progress=None, rarity=None, owners=None,
                              is_map=False, thumbnail_png=None, difficulty=None,
                              completions=None):
-    unlocked = unlocked or is_map
+    unlocked = True if is_map else unlocked
+    locked = unlocked is False
     avatar = open_image(avatar_png)
     art = open_image(thumbnail_png if is_map else icon_png)
-    # The other cards' gradient, in the map's or badge's colours; the
-    # player's when there's no art to take them from.
-    canvas, ink = player_backdrop(username, art or avatar, None,
+    # The player's background; else the other cards' gradient in the map's or
+    # badge's colours, or the player's when there's no art to take them from.
+    canvas, ink = player_backdrop(username or name, art or avatar,
+                                  open_image(background_png),
                                   ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT)
     if is_map:
         draw_achievement_map(canvas, art)
@@ -4254,20 +4259,24 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
         kicker, progress = "Map achievement", None
     else:
         draw_achievement_ring(canvas, art, unlocked)
-        stats = [("Unlocked", unlocked_date or "Yes", "#6CC4F4", "#2A78B8") if unlocked
-                 else ("Status", "Locked", "#A6B4C8", "#5A6A85")]
+        stats = []
+        if unlocked:
+            stats.append(("Unlocked", unlocked_date or "Yes", "#6CC4F4", "#2A78B8"))
+        elif locked:
+            stats.append(("Status", "Locked", "#A6B4C8", "#5A6A85"))
         if rarity:
             stats.append(("Rarity", f"{rarity} of players", "#A57CF7", "#5E37B8"))
         if owners is not None:
             stats.append(("Owners", format_count(owners), "#8BE04E", "#3F8F1E"))
         kicker = f"Achievement · {category}" if category else "Achievement"
-        progress = None if unlocked else progress
-    draw_achievement_player(canvas, username, avatar)
+        progress = progress if locked else None
+    if username:
+        draw_achievement_player(canvas, username, avatar)
 
     left = 404 if is_map else 372
     room = ACHIEVEMENT_RIGHT - left
     label = Text(kicker, HAND, 22, line_height=1, stroke=4, stroke_color=ink)
-    fill, dark = ("#FFD64F", "#A87A00") if unlocked else ("#D9DEE8", "#6A7890")
+    fill, dark = ("#D9DEE8", "#6A7890") if locked else ("#FFD64F", "#A87A00")
     style = dict(line_height=1, stroke=9, stroke_color=rgba(dark), shadow=4)
     text = drawable_text(name or "", DISPLAY) or "Achievement"
     title = (fit_text(text, DISPLAY, 48, room - 76, min_size=28, **style)
@@ -4275,12 +4284,12 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
     lines = [Text(line, HAND, 28, line_height=1.15, stroke=5, stroke_color=ink) for line in wrap_lines(
         drawable_text(description or "", HAND), HAND, 28, min(520, room),
         2 if progress else 3)]
-    laid_out, widths = achievement_stats(stats, room, ink)
+    laid_out, widths = achievement_stats(stats, room, ink) if stats else ([], [])
 
     title_height = 12 + 48 + 6
     lines_height = sum(line.height for line in lines)
-    stats_height = 4 + 20 + 7 + laid_out[0][1].height + 3
-    heights = [22, title_height, stats_height]
+    heights = [22, title_height]
+    heights += [4 + 20 + 7 + laid_out[0][1].height + 3] if laid_out else []
     heights += [lines_height] if lines else []
     heights += [62] if progress else []
     top = (ACHIEVEMENT_TOP + ACHIEVEMENT_BOTTOM - sum(heights)
@@ -4307,6 +4316,9 @@ def compose_achievement_card(*, username, avatar_png=None, name, description="",
 def render_achievement_card(**fields):
     """One achievement as PNG bytes, for the player named top-right.
 
+    Without a `username` there's no player on it; pass `unlocked` None then,
+    which leaves the status out. `background_png` is the profile's chosen
+    map thumbnail; without one the backdrop takes the achievement's colours.
     A badge: `icon_png`, `unlocked`, `unlocked_date` (text), `category`
     (text after "Achievement ·"), `progress` ((current, goal), shown while
     locked), `rarity` ("4.2%") and `owners`; what's None is left out.

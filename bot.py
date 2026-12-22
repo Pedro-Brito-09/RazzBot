@@ -10523,14 +10523,18 @@ def badge_rarity(statistics):
     return f"{percent:.1f}".removesuffix(".0") + "%"
 
 async def badge_achievement_fields(item, user_id):
+    """The card's fields for a badge; user_id None leaves out whether it's
+    owned."""
     badge, name = item["badge"], item["names"][0]
     statistics = badge.get("statistics") or {}
     # "500 wins" is the one kind of badge whose progress the bot can read.
     goal = re.fullmatch(r"\W*(\d[\d,]*) wins?\W*", name, re.IGNORECASE)
     (owned, date), icon_png = await asyncio.gather(
-        fetch_badge_award(user_id, item["id"]), fetch_badge_art(badge))
+        fetch_badge_award(user_id, item["id"]) if user_id is not None
+        else asyncio.sleep(0, (None, None)),
+        fetch_badge_art(badge))
     progress = None
-    if goal and not owned:
+    if goal and owned is False:
         target = int(goal.group(1).replace(",", ""))
         wins = await fetch_ordered_entry(str(user_id), datastore="Data", scope="Wins")
         if wins is not None and target:
@@ -10605,18 +10609,23 @@ async def achievement_command(ctx, *, name: str):
                        + "\n".join(lines), allowed_mentions=SILENT)
         return
 
-    user_id, username = await resolve_command_user(ctx, None)
-    if user_id is None:
-        return
+    # Without a linked account the card is just about the achievement.
+    user_id = await fetch_linked_user_id(ctx.author.id)
+    username = await fetch_username(user_id) if user_id is not None else None
+    if username is None:
+        user_id = None
     item = matches[0]
-    fields, avatar_png = await asyncio.gather(
+    fields, avatar_png, background_png = await asyncio.gather(
         badge_achievement_fields(item, user_id) if item["kind"] == "badge"
         else map_achievement_fields(item),
-        fetch_avatar_png(user_id),
+        fetch_avatar_png(user_id) if user_id is not None else asyncio.sleep(0),
+        fetch_profile_background_png(user_id) if user_id is not None
+        else asyncio.sleep(0),
     )
     image = await asyncio.to_thread(
         card_render.render_achievement_card,
-        username=username, avatar_png=avatar_png, **fields)
+        username=username, avatar_png=avatar_png,
+        background_png=background_png, **fields)
     view = AchievementCardView(image, fields["name"])
     view.message = await ctx.send(view=view, files=view.card_files())
 
