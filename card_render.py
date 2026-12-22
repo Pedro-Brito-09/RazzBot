@@ -2005,13 +2005,13 @@ BADGES_BANNER_MAX_RIGHT = 620
 
 
 @functools.lru_cache(maxsize=16)
-def badge_outline(shape, dashed, color):
+def badge_outline(shape, dashed, color, size=BADGE_TILE):
     """The design's outline frame (white, with a see-through shade under
-    it) tinted `color`, as its CSS mask + background does, at 88px."""
+    it) tinted `color`, as its CSS mask + background does."""
     name = f"outline-{shape}{'-dashed' if dashed else ''}"
     with Image.open(os.path.join(ASSETS, "badges", f"{name}.png")) as image:
         alpha = image.convert("RGBA").getchannel("A").resize(
-            (px(BADGE_TILE), px(BADGE_TILE)), Image.LANCZOS)
+            (px(size), px(size)), Image.LANCZOS)
     tinted = Image.new("RGBA", alpha.size, color[:3] + (0,))
     tinted.putalpha(alpha.point(lambda a: a * color[3] // 255))
     return tinted
@@ -3217,16 +3217,16 @@ POOL_TILTS = (-2, 1.5, -1.5, 2, -1)
 POOL_TITLE_SIZE, POOL_TITLE_MIN, POOL_TITLE_GAP = 42, 30, 16
 
 
-def pool_backdrop():
-    canvas = vertical_gradient(px(POOL_WIDTH), px(POOL_HEIGHT), POOL_SKY)
-    height = POOL_HEIGHT - POOL_HILL_TOP
+def pool_backdrop(card_height=POOL_HEIGHT, hill_top=POOL_HILL_TOP):
+    canvas = vertical_gradient(px(POOL_WIDTH), px(card_height), POOL_SKY)
+    height = card_height - hill_top
 
     def paint(draw, k):
         draw.ellipse((-60 * k, 0, (1080 - 60) * k, 190 * k), fill=255)
 
     hill = solid(POOL_WIDTH, height, rgba("#4F8E3A"))
     hill.putalpha(shape_mask(POOL_WIDTH, height, paint))
-    canvas.alpha_composite(hill, (0, px(POOL_HILL_TOP)))
+    canvas.alpha_composite(hill, (0, px(hill_top)))
     return canvas
 
 
@@ -4054,3 +4054,304 @@ def render_bracket_card(**fields):
             image.paste(name.patch(index / frames_count), name.at)
 
         return encode_lazy_animation(still, frames_count, draw_frame, delay), "webp"
+
+
+# ---------------------------------------------------------------- achievement card
+
+ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT = 960, 460
+# The pool card's hill, 10px lower: bottom -130px.
+ACHIEVEMENT_HILL_TOP = ACHIEVEMENT_HEIGHT + 130 - 190
+ACHIEVEMENT_INK = "#2160B8"
+# The text column is centred between top 50px and bottom 70px, with 14px gaps.
+ACHIEVEMENT_TOP, ACHIEVEMENT_BOTTOM, ACHIEVEMENT_GAP = 50, 390, 14
+ACHIEVEMENT_RIGHT = ACHIEVEMENT_WIDTH - 28
+# The badge ring's box, and how wide round art is drawn in it: just under
+# the solid ring's inner edge, or clear of the dashes.
+RING_LEFT, RING_TOP, RING_SIZE = 45, 75, 280
+RING_ART, RING_DISC, RING_DISC_LOCKED = 180, 212, 190
+# (fill, text outline) per tier, after the colours of the forum's tags.
+DIFFICULTY_COLORS = {
+    "easy": ("#8BE04E", "#3F8F1E"),
+    "medium": ("#FFD64F", "#A87A00"),
+    "hard": ("#FF7A6B", "#C23A2E"),
+    "insane": ("#6CC4F4", "#2A78B8"),
+    "inhumane": ("#A57CF7", "#5E37B8"),
+    "how": ("#D9DEE8", "#6A7890"),
+}
+NO_DIFFICULTY_COLORS = ("#A6B4C8", "#5A6A85")
+
+
+@functools.lru_cache(maxsize=1)
+def sunburst():
+    """White 10deg rays every 20deg, 380px across, fading out from 94px to
+    188px off the centre (the mask's 35% and 70% of the corner distance)."""
+    size = 380
+
+    def paint(draw, k):
+        for angle in range(0, 360, 20):
+            # CSS conic gradients start at the top, Pillow's angles at 3 o'clock.
+            draw.pieslice((0, 0, size * k, size * k), angle - 90, angle - 80, fill=255)
+
+    rays = shape_mask(size, size, paint)
+    fade = Image.radial_gradient("L").resize(rays.size, Image.BILINEAR).point(
+        lambda v: round(255 * 0.22 * min(1, max(0, (188 - v / 255 * 190) / 94))))
+    layer = Image.new("RGBA", rays.size, (255, 255, 255, 0))
+    layer.putalpha(ImageChops.multiply(rays, fade))
+    return layer
+
+
+def is_full_disc(icon):
+    """Whether badge art fills its circle, rather than being a cut-out
+    shape on a transparent background."""
+    alpha = icon.getchannel("A")
+    cx, cy = (icon.width - 1) / 2, (icon.height - 1) / 2
+    return all(
+        alpha.getpixel((round(cx + cx * 0.92 * math.cos(math.radians(angle))),
+                        round(cy + cy * 0.92 * math.sin(math.radians(angle))))) > 200
+        for angle in range(0, 360, 15))
+
+
+def draw_achievement_ring(canvas, icon, unlocked):
+    """The badge art in its ring: solid yellow over a sunburst when
+    unlocked, dashed white with greyed art when not."""
+    if unlocked:
+        place(canvas, sunburst(), -5, 25, 380, 380)
+    ring = badge_outline("circle", not unlocked, rgba("#FFD64F") if unlocked else WHITE,
+                         RING_SIZE)
+    layer = Image.new("RGBA", ring.size, (0, 0, 0, 0))
+    disc = icon is None or is_full_disc(icon)
+    if disc:
+        # Art with its own background: cut round, tucked under the ring.
+        size = RING_DISC if unlocked else RING_DISC_LOCKED
+        if icon is None:
+            art = badge_placeholder(size, True, rgba(BADGE_COLORS[0]), not unlocked)
+        else:
+            art = badge_icon(icon, size, True, not unlocked)
+        inset = (RING_SIZE - size) / 2
+        layer.alpha_composite(art, (px(inset), px(inset)))
+        layer.alpha_composite(ring)
+    else:
+        layer.alpha_composite(ring)
+        # object-fit: contain.
+        scale = px(RING_ART) / max(icon.size)
+        art = icon.resize((max(1, round(icon.width * scale)),
+                           max(1, round(icon.height * scale))), Image.LANCZOS)
+        if unlocked:
+            art = with_drop_shadow(art, 5, color=(20, 20, 60, 56))
+        else:
+            grey = art.convert("L").point(lambda v: min(255, round(v * 1.1)))
+            art = Image.merge("RGBA", (grey, grey, grey,
+                                       art.getchannel("A").point(lambda a: a // 2)))
+        layer.alpha_composite(art, ((layer.width - art.width) // 2,
+                                    (layer.height - art.height) // 2))
+    place(canvas, layer, RING_LEFT, RING_TOP, RING_SIZE, RING_SIZE, rotate=-3)
+
+
+def draw_achievement_map(canvas, map_name, thumbnail):
+    """The map's photo in a white frame, its name tag over the corner."""
+    width, height, border = 340, 210, 7
+    frame = clip_to(solid(width, height, WHITE), rounded_mask(width, height, 12))
+    inner = (width - 2 * border, height - 2 * border)
+    if thumbnail is not None:
+        photo = solid(*inner, rgba("#0B0B14"))
+        photo.alpha_composite(cover_crop(thumbnail, photo.width, photo.height))
+    else:
+        photo = map_backdrop(*NO_THUMBNAIL_PHOTO_COLORS, *inner)[0].copy()
+        icon = 100
+        paste_icon(photo, map_icon("map-blue", icon), (inner[0] - icon) / 2,
+                   (inner[1] - icon) / 2)
+    frame.alpha_composite(clip_to(photo, rounded_mask(*inner, 5)), (px(border), px(border)))
+    place(canvas, with_drop_shadow(frame, 7), 30, 110, width, height, rotate=-3)
+
+    label = Text("Map", HAND, 18, line_height=1, fill=rgba("#1E6E55"))
+    text = drawable_text(map_name or "", DISPLAY) or "Unnamed"
+    style = dict(stroke=6, stroke_color=rgba("#239372"))
+    room = 330 - 18 - label.width - 8 - 18
+    name = (fit_text(text, DISPLAY, 26, room, min_size=18, **style)
+            or ellipsize(text, DISPLAY, 18, room, **style))
+    tag_width, tag_height = 18 + label.width + 8 + name.width + 18, 6 + name.height + 2
+
+    def content(image, draw):
+        # align-items: baseline.
+        label.draw(draw, 18, 6 + name.baseline - label.baseline)
+        name.draw(draw, 18 + label.width + 8, 6)
+
+    body = strip(tag_width, tag_height, rgba("#7FE8C2"), CLIP_STAT, content)
+    place(canvas, with_drop_shadow(body, 4), 20, 86, tag_width, tag_height, rotate=-4)
+
+
+def draw_achievement_player(canvas, username, avatar):
+    text = drawable_text(username or "", DISPLAY) or "Unknown"
+    name = ellipsize(text, DISPLAY, 22, 240, stroke=6, stroke_color=rgba("#C4610F"))
+    width, height = 18 + name.width + 18, 6 + name.height + 2
+    body = strip(width, height, rgba("#FFA851"), CLIP_STAT,
+                 lambda image, draw: name.draw(draw, 18, 6))
+    left = ACHIEVEMENT_RIGHT - 60
+    place(canvas, with_drop_shadow(body, 4), left - 10 - width, 24 + (60 - height) / 2,
+          width, height, rotate=1.5)
+    tile = framed_avatar(avatar, 60, 5, 16, "#CFE8FF", "#4F78B0")
+    place(canvas, with_drop_shadow(tile, 5), left, 24, 60, 60, rotate=4)
+
+
+def wrap_lines(text, face, size, room, max_lines):
+    """The text wrapped at spaces, the last line cut short if it runs over."""
+    font = load_font(face, size)
+    lines = []
+    for word in text.split():
+        joined = f"{lines[-1]} {word}" if lines else word
+        if lines and font.getlength(joined) / SCALE <= room:
+            lines[-1] = joined
+        else:
+            lines.append(word)
+    if len(lines) > max_lines:
+        lines[max_lines - 1:] = [" ".join(lines[max_lines - 1:])]
+    return [_cut(line, font, room) for line in lines]
+
+
+def draw_achievement_progress(canvas, left, top, current, goal):
+    """"Progress", "312 / 500" and the bar under them: 470 x 62."""
+    width, bar_height, fill_height = 470, 34, 24
+    outline = rgba("#5E37B8")
+    draw = ImageDraw.Draw(canvas)
+    style = dict(line_height=1, stroke=6, stroke_color=outline)
+    big = Text(format_count(current), DISPLAY, 24, **style)
+    small = Text(f" / {format_count(goal)}", DISPLAY, 18, **style)
+    label = Text("Progress", HAND, 20, line_height=1, stroke_color=rgba(ACHIEVEMENT_INK),
+                 shadow=2)
+    label.draw(draw, left, top + big.baseline - label.baseline)
+    small.draw(draw, left + width - small.width, top + big.baseline - small.baseline)
+    big.draw(draw, left + width - small.width - big.width, top)
+
+    # Rounded down, so it only says 100% once it is.
+    percent = max(0, min(100, 100 * current // goal)) if goal else 0
+    fill_width = min(width - 10, width * percent / 100)
+    tag = Text(f"{percent}%", DISPLAY, 16, stroke=5, stroke_color=rgba("#3F8F1E"))
+
+    def fill_content(image, tag_draw):
+        shine_width = fill_width - 18
+        if shine_width > 5:
+            shine = clip_to(solid(shine_width, 5, (255, 255, 255, 115)),
+                            rounded_mask(shine_width, 5, 2.5))
+            image.alpha_composite(shine, (px(6), px(3)))
+        # Under about 12% the label doesn't fit in the fill.
+        if fill_width >= tag.width + 24:
+            tag.draw(tag_draw, fill_width - 12 - tag.width,
+                     (fill_height - tag.height - 3) / 2 + 3)
+
+    def track_content(image, _):
+        if fill_width >= 4:
+            image.alpha_composite(strip(fill_width, fill_height, rgba("#8BE04E"),
+                                        CLIP_BAR_FILL, fill_content), (px(5), px(5)))
+
+    bar = strip(width, bar_height, outline, CLIP_BAR, track_content)
+    place(canvas, with_drop_shadow(bar, 4), left, top + 24 + 4, width, bar_height, rotate=-0.8)
+
+
+def achievement_stats(stats, room):
+    """The strips' (caption, value, fill) Texts, sized down together until
+    the row fits the column."""
+    for size in range(25, 13, -1):
+        laid_out = [
+            (Text(caption, HAND, 18, line_height=1, stroke_color=rgba(ACHIEVEMENT_INK),
+                  shadow=2),
+             Text(value, DISPLAY, size, stroke=6, stroke_color=rgba(dark)), fill)
+            for caption, value, fill, dark in stats]
+        widths = [max(6 + caption.width, 40 + value.width) for caption, value, _ in laid_out]
+        if sum(widths) + 14 * (len(widths) - 1) <= room:
+            break
+    return laid_out, widths
+
+
+def draw_achievement_stats(canvas, left, top, laid_out, widths):
+    pad = 12
+    for index, ((caption, value, fill), width) in enumerate(zip(laid_out, widths)):
+        strip_height = 7 + value.height + 3
+        height = 18 + 2 + strip_height
+        layer = Image.new("RGBA", (px(width + 2 * pad), px(height + 2 * pad)), (0, 0, 0, 0))
+        body = strip(width, strip_height, rgba(fill), CLIP_STAT,
+                     lambda image, draw: value.draw(draw, (width - value.width) / 2, 7))
+        layer.alpha_composite(with_drop_shadow(body, 4, pad=pad), (0, px(20)))
+        caption.draw(ImageDraw.Draw(layer), pad + 6, pad)
+        place(canvas, layer, left, top, width, height, rotate=(-1.5, 1, -1)[index % 3])
+        left += width + 14
+
+
+def compose_achievement_card(*, username, avatar_png=None, name, description="",
+                             category=None, unlocked=True, icon_png=None,
+                             unlocked_date=None, progress=None, rarity=None, owners=None,
+                             map_name=None, thumbnail_png=None, difficulty=None,
+                             completions=None):
+    is_map = map_name is not None
+    unlocked = unlocked or is_map
+    canvas = pool_backdrop(ACHIEVEMENT_HEIGHT, ACHIEVEMENT_HILL_TOP)
+    if is_map:
+        draw_achievement_map(canvas, map_name, open_image(thumbnail_png))
+        tier = (difficulty or "").lower().split()
+        fill, dark = DIFFICULTY_COLORS.get(tier[-1] if tier else "", NO_DIFFICULTY_COLORS)
+        stats = [("Difficulty", difficulty or "Not set", fill, dark),
+                 ("Completions", format_count(completions), "#6CC4F4", "#2A78B8")]
+        kicker, progress = "Map achievement", None
+    else:
+        draw_achievement_ring(canvas, open_image(icon_png), unlocked)
+        stats = [("Unlocked", unlocked_date or "Yes", "#6CC4F4", "#2A78B8") if unlocked
+                 else ("Status", "Locked", "#A6B4C8", "#5A6A85")]
+        if rarity:
+            stats.append(("Rarity", f"{rarity} of players", "#A57CF7", "#5E37B8"))
+        if owners is not None:
+            stats.append(("Owners", format_count(owners), "#8BE04E", "#3F8F1E"))
+        kicker = f"Achievement · {category}" if category else "Achievement"
+        progress = None if unlocked else progress
+    draw_achievement_player(canvas, username, open_image(avatar_png))
+
+    left = 404 if is_map else 372
+    room = ACHIEVEMENT_RIGHT - left
+    label = Text(kicker, HAND, 22, line_height=1, stroke_color=rgba(ACHIEVEMENT_INK), shadow=2)
+    fill, dark = ("#FFD64F", "#A87A00") if unlocked else ("#D9DEE8", "#6A7890")
+    style = dict(line_height=1, stroke=9, stroke_color=rgba(dark), shadow=4)
+    text = drawable_text(name or "", DISPLAY) or "Achievement"
+    title = (fit_text(text, DISPLAY, 48, room - 76, min_size=28, **style)
+             or ellipsize(text, DISPLAY, 28, room - 76, **style))
+    lines = [Text(line, HAND, 28, line_height=1.15) for line in wrap_lines(
+        drawable_text(description or "", HAND), HAND, 28, min(520, room),
+        2 if progress else 3)]
+    laid_out, widths = achievement_stats(stats, room)
+
+    title_height = 12 + 48 + 6
+    lines_height = sum(line.height for line in lines)
+    stats_height = 4 + 20 + 7 + laid_out[0][1].height + 3
+    heights = [22, title_height, stats_height]
+    heights += [lines_height] if lines else []
+    heights += [62] if progress else []
+    top = (ACHIEVEMENT_TOP + ACHIEVEMENT_BOTTOM - sum(heights)
+           - ACHIEVEMENT_GAP * (len(heights) - 1)) / 2
+
+    label.draw(ImageDraw.Draw(canvas), left, top)
+    top += 22 + ACHIEVEMENT_GAP
+    title_width = title.width + 76
+    body = strip(title_width, title_height, rgba(fill), CLIP_BANNER,
+                 lambda image, draw: title.draw(draw, 38, 12 + (48 - title.height) / 2))
+    place(canvas, with_drop_shadow(body, 5), left, top, title_width, title_height, rotate=-1.5)
+    top += title_height + ACHIEVEMENT_GAP
+    if lines:
+        draw_glowing_text(canvas, [(line, left, top + index * line.height)
+                                   for index, line in enumerate(lines)],
+                          rgba(ACHIEVEMENT_INK))
+        top += lines_height + ACHIEVEMENT_GAP
+    if progress:
+        draw_achievement_progress(canvas, left, top, *progress)
+        top += 62 + ACHIEVEMENT_GAP
+    draw_achievement_stats(canvas, left, top + 4, laid_out, widths)
+    return clip_to(canvas, rounded_mask(ACHIEVEMENT_WIDTH, ACHIEVEMENT_HEIGHT, 24))
+
+
+def render_achievement_card(**fields):
+    """One achievement as PNG bytes, for the player named top-right.
+
+    A badge: `icon_png`, `unlocked`, `unlocked_date` (text), `category`
+    (text after "Achievement ·"), `progress` ((current, goal), shown while
+    locked), `rarity` ("4.2%") and `owners`; what's None is left out.
+    A map achievement is one with a `map_name`: `thumbnail_png`,
+    `difficulty` ("High Hard", None for "Not set") and `completions`. It has
+    no locked look. `name` and `description` are shared.
+    """
+    return png_bytes(compose_achievement_card(**fields))

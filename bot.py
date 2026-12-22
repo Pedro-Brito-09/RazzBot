@@ -14,6 +14,7 @@ import io
 import socket
 import contextvars
 import copy
+import difflib
 import functools
 import random
 import re
@@ -3236,6 +3237,20 @@ class ProfileCardView(ProfileView):
     def card_files(self):
         return [discord.File(io.BytesIO(self.card_image), filename=self.filename)]
 
+async def home_achievement_roles():
+    """The home server's achievement roles, as (role, rule) pairs: one per
+    rule whose role still exists."""
+    home = bot.get_guild(HOME_GUILD.id) if HOME_GUILD is not None else None
+    if home is None:
+        return []
+    pairs = []
+    for rule in visible_achievement_rules(await fetch_role_rules(home.id)):
+        role_id = rule_role_id(rule)
+        role = home.get_role(role_id) if role_id is not None else None
+        if role is not None and role_id not in SYNC_CATEGORY_ROLE_IDS:
+            pairs.append((role, rule))
+    return pairs
+
 async def map_achievement_items(user_id):
     """The home server's map achievements as badge card items: one per
     role whose rule is completing a map, earned when the player is on that
@@ -3243,22 +3258,15 @@ async def map_achievement_items(user_id):
 
     Badge rules are left out: the badge itself is already on the card.
     """
-    home = bot.get_guild(HOME_GUILD.id) if HOME_GUILD is not None else None
-    if home is None:
-        return []
-    rules = [rule for rule in visible_achievement_rules(await fetch_role_rules(home.id))
-             if rule.get("type") == "map"]
     wanted, seen = [], set()
-    for rule in rules:
-        role_id = rule_role_id(rule)
-        role = home.get_role(role_id) if role_id is not None else None
-        if role is None or role_id in seen or role_id in SYNC_CATEGORY_ROLE_IDS:
+    for role, rule in await home_achievement_roles():
+        if rule["type"] != "map" or role.id in seen:
             continue
         try:
             map_id = int(rule.get("value"))
         except (TypeError, ValueError):
             continue
-        seen.add(role_id)
+        seen.add(role.id)
         wanted.append((role.name, map_id))
     if not wanted:
         return []
@@ -10432,6 +10440,185 @@ async def achievements_card_for(ctx, username):
     if view is None:
         await ctx.send(error)
     return view
+
+def achievement_search_key(name):
+    """A name down to its letters and digits, so case, punctuation and
+    emoji don't have to be typed."""
+    return "".join(c for c in str(name).casefold() if c.isalnum())
+
+async def list_achievements():
+    """Everything !achievement can open: each game badge, then each map
+    achievement. `names` are what it can be found by, its own name first."""
+    badges, roles, maps_by_id = await asyncio.gather(
+        fetch_universe_badges(), home_achievement_roles(), get_community_maps(),
+    )
+    found = {}
+    for badge in badges:
+        found["badge", badge["id"]] = {
+            "kind": "badge", "id": badge["id"], "badge": badge,
+            "names": [badge_display_name(badge)],
+        }
+    for role, rule in roles:
+        key = rule["type"], rule.get("value")
+        if key in found:
+            found[key]["names"].append(role.name)
+        elif rule["type"] == "map":
+            entry = (maps_by_id or {}).get(rule.get("value"))
+            names = [role.name] + ([entry["Name"]] if (entry or {}).get("Name") else [])
+            found[key] = {"kind": "map", "id": rule.get("value"), "entry": entry,
+                          "rule": rule, "names": names}
+    return list(found.values())
+
+def match_achievements(achievements, query):
+    """The achievements a query names: by ID, else by exact name, else by
+    part of a name."""
+    wanted = clean_map_reference(query)
+    if wanted.isdigit():
+        by_id = [item for item in achievements if str(item["id"]) == wanted]
+        if by_id:
+            return by_id
+    key = achievement_search_key(wanted)
+    if not key:
+        return []
+    keyed = [(item, [achievement_search_key(name) for name in item["names"]])
+             for item in achievements]
+    return ([item for item, names in keyed if key in names]
+            or [item for item, names in keyed if any(key in name for name in names)])
+
+async def fetch_badge_award(user_id, badge_id):
+    """(owned, "Nov 18, 2026" or None) for one player and badge."""
+    data = await request_json(
+        f"https://badges.roblox.com/v1/users/{user_id}/badges/awarded-dates"
+        f"?badgeIds={badge_id}", label="fetch_badge_award")
+    award = next(iter((data or {}).get("data") or []), None)
+    if award is None:
+        return await player_owns_badge(user_id, badge_id), None
+    try:
+        day = datetime.strptime(str(award.get("awardedDate"))[:10], "%Y-%m-%d")
+    except ValueError:
+        return True, None
+    return True, f"{day:%b} {day.day}, {day.year}"
+
+async def fetch_badge_art(badge):
+    """One badge's art, large: its image asset, or the 150px icon."""
+    asset_id = badge.get("displayIconImageId") or badge.get("iconImageId")
+    if asset_id:
+        # fetch_map_thumbnails is any image asset's thumbnail, really.
+        art = await fetch_map_thumbnail_png({"Id": badge["id"], "ThumbnailId": asset_id})
+        if art is not None:
+            return art
+    url = (await fetch_badge_icons([badge["id"]])).get(badge["id"])
+    return await download_bytes(url, "fetch_badge_art") if url else None
+
+def badge_rarity(statistics):
+    """Roblox's own rarity figure: the share of the last day's players who
+    earned the badge, as "4.2%", or None."""
+    rate = statistics.get("winRatePercentage")
+    if not isinstance(rate, (int, float)):
+        return None
+    # Despite the name, it's a fraction.
+    percent = rate * 100
+    if 0 < percent < 0.1:
+        return "<0.1%"
+    return f"{percent:.1f}".removesuffix(".0") + "%"
+
+async def badge_achievement_fields(item, user_id):
+    badge, name = item["badge"], item["names"][0]
+    statistics = badge.get("statistics") or {}
+    # "500 wins" is the one kind of badge whose progress the bot can read.
+    goal = re.fullmatch(r"\W*(\d[\d,]*) wins?\W*", name, re.IGNORECASE)
+    (owned, date), icon_png = await asyncio.gather(
+        fetch_badge_award(user_id, item["id"]), fetch_badge_art(badge))
+    progress = None
+    if goal and not owned:
+        target = int(goal.group(1).replace(",", ""))
+        wins = await fetch_ordered_entry(str(user_id), datastore="Data", scope="Wins")
+        if wins is not None and target:
+            progress = min(int(wins), target), target
+    return {
+        "name": name,
+        "description": badge.get("displayDescription") or badge.get("description") or "",
+        "category": "Wins" if goal else None, "unlocked": owned,
+        "unlocked_date": date, "icon_png": icon_png, "progress": progress,
+        "rarity": badge_rarity(statistics), "owners": statistics.get("awardedCount"),
+    }
+
+async def map_achievement_fields(item):
+    board, thumbnail_png = await asyncio.gather(
+        fetch_board(MAP_LEADERBOARD_KEY.format(id=item["id"])),
+        fetch_map_thumbnail_png(item["entry"]),
+    )
+    map_name = (item["entry"] or {}).get("Name") or f"#{item['id']}"
+    return {
+        "name": item["names"][0], "description": f"Complete the map {map_name}.",
+        "map_name": map_name, "thumbnail_png": thumbnail_png,
+        "difficulty": rule_difficulty(item["rule"]),
+        "completions": len(board) if board is not None else None,
+    }
+
+class AchievementCardView(CardView):
+    """One achievement's image card."""
+
+    def __init__(self, card_image, name):
+        super().__init__()
+        self.card_image = card_image
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(media="attachment://achievement.png",
+                         description=f"The {name} achievement"[:256])
+        self.add_item(gallery)
+        note = dev_universe_note()
+        if note:
+            self.add_item(discord.ui.TextDisplay(note))
+
+    def card_files(self):
+        return [discord.File(io.BytesIO(self.card_image), filename="achievement.png")]
+
+@bot.hybrid_command(name="achievement", description="Show one achievement's info")
+@app_commands.describe(name="A badge or map achievement's name, or part of it")
+async def achievement_command(ctx, *, name: str):
+    await ctx.defer()
+    if card_render is None:
+        await ctx.send("Image cards need Pillow — run `!restart` to install it.")
+        return
+    achievements = await list_achievements()
+    if not achievements:
+        await ctx.send("Couldn't fetch the achievements. Try again in a moment.")
+        return
+
+    matches = match_achievements(achievements, name)
+    if not matches:
+        text = f"No achievement named **{discord.utils.escape_markdown(name[:100])}**."
+        by_key = {achievement_search_key(known): item["names"][0]
+                  for item in achievements for known in item["names"]}
+        close = difflib.get_close_matches(achievement_search_key(name), by_key, n=3)
+        near = list(dict.fromkeys(by_key[key] for key in close))
+        if near:
+            text += " Did you mean " + ", ".join(f"**{n}**" for n in near) + "?"
+        await ctx.send(text, allowed_mentions=SILENT)
+        return
+    if len(matches) > 1:
+        lines = [f"- **{item['names'][0]}** ({item['kind']} `{item['id']}`)"
+                 for item in matches[:15]]
+        if len(matches) > len(lines):
+            lines.append(f"- and {len(matches) - len(lines)} more")
+        await ctx.send(f"{len(matches)} achievements match. Use a full name or an ID:\n"
+                       + "\n".join(lines), allowed_mentions=SILENT)
+        return
+
+    user_id, username = await resolve_command_user(ctx, None)
+    if user_id is None:
+        return
+    item = matches[0]
+    fields, avatar_png = await asyncio.gather(
+        badge_achievement_fields(item, user_id) if item["kind"] == "badge"
+        else map_achievement_fields(item),
+        fetch_avatar_png(user_id),
+    )
+    image = await asyncio.to_thread(
+        card_render.render_achievement_card,
+        username=username, avatar_png=avatar_png, **fields)
+    view = AchievementCardView(image, fields["name"])
+    view.message = await ctx.send(view=view, files=view.card_files())
 
 class InteractionReplies:
     """Just enough of a Context for resolve_command_user: who ran a slash
